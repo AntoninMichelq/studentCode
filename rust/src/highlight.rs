@@ -410,7 +410,11 @@ pub fn highlight(text: &str, lang: Lang, p: &Palette, font: &FontId) -> LayoutJo
             continue;
         }
         if include_line && c == b'<' {
-            let end = b[i..].iter().position(|&x| x == b'>' || x == b'\n').map(|x| x + i + 1).unwrap_or(n);
+            // fin de l'en-tête « <…> » ; si le « > » manque, s'arrêter avant le '\n'
+            let end = b[i..].iter().position(|&x| x == b'>' || x == b'\n').map(|x| {
+                let p = x + i;
+                if b[p] == b'>' { p + 1 } else { p }
+            }).unwrap_or(n);
             push(&mut job, i, end.min(n), Kind::Include);
             i = end.min(n);
             continue;
@@ -457,8 +461,12 @@ pub fn highlight(text: &str, lang: Lang, p: &Palette, font: &FontId) -> LayoutJo
         // chaînes
         if c == b'"' || c == b'\'' || (c == b'`' && matches!(lang, Lang::Js | Lang::Ts | Lang::Go | Lang::Shell)) {
             let s = str_prefix.take().unwrap_or(i);
-            // en Rust, ' est souvent une durée de vie : 'a
-            if c == b'\'' && lang == Lang::Rust && !(i + 2 < n && (b[i + 2] == b'\'' || b[i + 1] == b'\\')) {
+            // en Rust, ' est souvent une durée de vie : 'a ; un littéral de caractère ('é', '→') reste une chaîne
+            let is_char_lit = i + 1 < n && (b[i + 1] == b'\\' || text[i + 1..].chars().next().map(|ch| {
+                let end = i + 1 + ch.len_utf8();
+                end < n && b[end] == b'\''
+            }).unwrap_or(false));
+            if c == b'\'' && lang == Lang::Rust && !is_char_lit {
                 i += 1;
                 while i < n && is_ident(b[i]) {
                     i += 1;
@@ -515,7 +523,7 @@ pub fn highlight(text: &str, lang: Lang, p: &Palette, font: &FontId) -> LayoutJo
                     continue;
                 }
                 let prev = text[..s].trim_end_matches([' ', '\t']);
-                let prev_word = &prev[prev.rfind(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map(|x| x + 1).unwrap_or(0)..];
+                let prev_word = prev.rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_')).next().unwrap_or("");
                 let k = if PY_QSCI_KW.split_whitespace().any(|kw| kw == w) {
                     Kind::Keyword
                 } else if prev_word == "def" && prev.len() < s {
@@ -557,7 +565,7 @@ pub fn highlight(text: &str, lang: Lang, p: &Palette, font: &FontId) -> LayoutJo
                 while i < n && b[i] != close && b[i] != b'\n' {
                     i += 1;
                 }
-                i = (i + 1).min(n);
+                if i < n && b[i] == close { i += 1; }
             } else {
                 while i < n && (is_ident(b[i]) || b[i] == b'@' || b[i] == b'?') {
                     i += 1;
@@ -666,5 +674,28 @@ mod tests {
         let src = "// é à ç\nint x = 1; // ✓\nchar *s = \"déjà\";\n";
         let job = highlight(src, Lang::C, &p, &FontId::monospace(13.0));
         assert_eq!(job.text, src);
+    }
+
+    #[test]
+    fn python_multibyte_before_identifier() {
+        // NBSP, tiret cadratin, guillemet français : les octets de ces caractères ne doivent pas
+        // être coupés au milieu d'un caractère en cherchant le mot précédent.
+        let p = crate::theme::palette("Tokyo Night");
+        let src = "\u{00a0} x = 1\n— def foo():\n« bar\n";
+        let job = highlight(src, Lang::Python, &p, &FontId::monospace(13.0));
+        assert_eq!(job.text, src);
+        let v = kinds(src, Lang::Python);
+        assert_eq!(col(&v, "foo"), p.blue);
+    }
+
+    #[test]
+    fn rust_multibyte_char_literals() {
+        let p = crate::theme::palette("Tokyo Night");
+        let src = "let c = 'é'; let d = '→'; let e = '␣';\n";
+        let job = highlight(src, Lang::Rust, &p, &FontId::monospace(13.0));
+        assert_eq!(job.text, src);
+        let v = kinds(src, Lang::Rust);
+        assert_eq!(col(&v, "'é'"), p.green);
+        assert_eq!(col(&v, "'→'"), p.green);
     }
 }

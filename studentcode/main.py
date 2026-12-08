@@ -500,7 +500,8 @@ class Editor(QsciScintilla):
             if not auto:
                 self.autoCompleteFromDocument()
             return
-        prefix = IDENT.search(self.text(line)[:col]).group(0)
+        prefix = IDENT.search(self.text(line)[:col])
+        prefix = prefix.group(0) if prefix else ""
         if auto and names == [prefix]:
             return
         self.SendScintilla(self.SCI_AUTOCSETSEPARATOR, ord(" "))
@@ -520,7 +521,8 @@ class Editor(QsciScintilla):
         if style in (P.Comment, P.CommentBlock, P.SingleQuotedString, P.DoubleQuotedString,
                      P.TripleSingleQuotedString, P.TripleDoubleQuotedString):
             return
-        prefix = IDENT.search(before).group(0)
+        prefix = IDENT.search(before)
+        prefix = prefix.group(0) if prefix else ""
         if before.endswith(".") or (len(prefix) >= 2 and not prefix[0].isdigit()):
             self.complete(auto=True)
 
@@ -2189,8 +2191,12 @@ class MainWindow(QMainWindow):
     def split(self, orientation, start=True, before=False):
         """Scinde le volet actif ; renvoie le nouveau volet."""
         src = self.active
-        new = self.new_pane()
+        if src is None:
+            return None
         sp = src.parentWidget()
+        if sp is None:
+            return src
+        new = self.new_pane()
         idx = sp.indexOf(src)
         if sp.count() == 1:
             sp.setOrientation(orientation)
@@ -2218,7 +2224,7 @@ class MainWindow(QMainWindow):
         sp = pane.parentWidget()
         pane.setParent(None)
         pane.deleteLater()
-        while sp is not self.area and sp.count() == 0:
+        while sp is not None and sp is not self.area and sp.count() == 0:
             parent = sp.parentWidget()
             sp.setParent(None)
             sp.deleteLater()
@@ -2292,7 +2298,7 @@ class MainWindow(QMainWindow):
                 w = None
                 if t.get("k") == "file" and os.path.isfile(t.get("path", "")):
                     w = self.open_file(t["path"], pane=pane)
-                    if w is not None and "line" in t:
+                    if w is not None and "line" in t and hasattr(w, "setCursorPosition"):
                         w.setCursorPosition(t["line"], t.get("col", 0))
                     w = w or next((x for x in self.all_tabs() if getattr(x, "path", None) == t["path"]), None)
                 elif t.get("k") == "web" and HAS_WEB:
@@ -3058,12 +3064,14 @@ class MainWindow(QMainWindow):
         tab = next((t for t in self.all_tabs() if isinstance(t, WebTab) and getattr(t, "ai_site", None)), None)
 
         def paste():
-            if tab in self.all_tabs():
+            if tab is not None and tab in self.all_tabs():
                 tab.view.setFocus()
                 load_web()
                 tab.view.page().triggerAction(QWebEnginePage.WebAction.Paste)
         if tab is not None and tab.ai_site == site:
-            self.pane_of(tab).setCurrentWidget(tab)
+            pane = self.pane_of(tab)
+            if pane is not None:
+                pane.setCurrentWidget(tab)
             QTimer.singleShot(150, paste)  # même discussion : on colle directement
         else:
             if tab is None:
@@ -3075,8 +3083,12 @@ class MainWindow(QMainWindow):
                     self.set_active(code_pane)
                     pane = self.split(Qt.Orientation.Horizontal, start=False)
                 tab = self.open_url(url, pane=pane)
+                if tab is None:
+                    return
             else:
-                self.pane_of(tab).setCurrentWidget(tab)
+                pane = self.pane_of(tab)
+                if pane is not None:
+                    pane.setCurrentWidget(tab)
                 tab.load(url)
             tab.ai_site = site
 
@@ -3201,7 +3213,8 @@ class MainWindow(QMainWindow):
         self.repl.write(text + "\n", CYAN)
         if self.repl_proc is None or self.repl_proc.state() != QProcess.ProcessState.Running:
             self.start_repl()
-        self.repl_proc.write((text + "\n").encode("utf-8"))
+        if self.repl_proc is not None and self.repl_proc.state() == QProcess.ProcessState.Running:
+            self.repl_proc.write((text + "\n").encode("utf-8"))
 
     # ---------------------------------------------------------- exécution
     def clean_err(self, key, text):
@@ -3395,7 +3408,12 @@ class MainWindow(QMainWindow):
         return [[e.path, ln] for e in self.editors() if e.path for ln in e.breakpoints()]
 
     def dbg_connected(self):
-        self.dsock = self.server.nextPendingConnection()
+        if self.server is None:
+            return
+        sock = self.server.nextPendingConnection()
+        if sock is None:
+            return
+        self.dsock = sock
         self.dbuf = b""
         self.dsock.readyRead.connect(self.dbg_read)
         self.dbg_send({"cmd": "init", "breaks": self.all_breaks()})
@@ -3419,35 +3437,40 @@ class MainWindow(QMainWindow):
     def dbg_event(self, m):
         ev = m.get("event")
         if ev == "stopped":
-            self.stack = m["stack"]
+            self.stack = m.get("stack") or []
             self.set_state("debug_stopped")
             self.stack_list.blockSignals(True)
             self.stack_list.clear()
             for f in self.stack:
-                self.stack_list.addItem(f"{f['func']}   {os.path.basename(f['file'])}:{f['line']}")
+                if not isinstance(f, dict):
+                    continue
+                self.stack_list.addItem(f"{f.get('func', '?')}   "
+                                        f"{os.path.basename(f.get('file') or '')}:{f.get('line', 0)}")
             self.stack_list.setCurrentRow(0)
             self.stack_list.blockSignals(False)
             self.select_frame(0)
             self.activateWindow()
         elif ev == "vars":
-            if m["frame"] == self.frame:
+            if m.get("frame") == self.frame:
                 self.fill_vars(m)
         elif ev == "children":
-            item = self.child_req.pop(m["id"], None)
+            item = self.child_req.pop(m.get("id"), None)
             if item is not None:
                 item.takeChildren()
-                for d in m["items"]:
+                for d in m.get("items") or []:
                     self.add_var(item, d)
         elif ev == "eval":
-            if m["text"]:
-                self.out.write(m["text"] + "\n", RED if m.get("error") else TEAL)
+            text = m.get("text")
+            if text:
+                self.out.write(text + "\n", RED if m.get("error") else TEAL)
             self.dbg_send({"cmd": "vars", "frame": self.frame})
         elif ev == "exception":
-            if m.get("file"):
-                ed = self.open_file(m["file"], m["line"])
+            line = m.get("line")
+            if m.get("file") and line is not None:
+                ed = self.open_file(m["file"], line)
                 if ed:
-                    ed.markerAdd(m["line"] - 1, ERRLINE)
-            self.statusBar().showMessage(m["text"], 10000)
+                    ed.markerAdd(line - 1, ERRLINE)
+            self.statusBar().showMessage(m.get("text", ""), 10000)
 
     def select_frame(self, i):
         if self.state != "debug_stopped" or not (0 <= i < len(self.stack)):
@@ -3455,10 +3478,11 @@ class MainWindow(QMainWindow):
         self.frame = i
         f = self.stack[i]
         self.clear_marks()
-        ed = self.open_file(f["file"], f["line"])
+        file, line = f.get("file"), f.get("line")
+        ed = self.open_file(file, line) if file and line is not None else None
         if ed:
-            ed.markerAdd(f["line"] - 1, CURLINE)
-            ed.markerAdd(f["line"] - 1, CUR)
+            ed.markerAdd(line - 1, CURLINE)
+            ed.markerAdd(line - 1, CUR)
         self.dbg_send({"cmd": "vars", "frame": i})
 
     def clear_marks(self, errors=False):
@@ -3472,14 +3496,15 @@ class MainWindow(QMainWindow):
         self.vars.clear()
         self.child_req.clear()
         for title, key in (("Locales", "locals"), ("Globales", "globals")):
-            if not m[key]:
+            values = m.get(key) or []
+            if not values:
                 continue
             top = QTreeWidgetItem([title])
             top.setForeground(0, QColor(COMMENT))
             self.vars.addTopLevelItem(top)
-            for d in m[key]:
+            for d in values:
                 self.add_var(top, d)
-            top.setExpanded(key == "locals" or not m["locals"])
+            top.setExpanded(key == "locals" or not m.get("locals"))
 
     def add_var(self, parent, d):
         it = QTreeWidgetItem([d["name"], d["type"], d["repr"]])
@@ -3543,7 +3568,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         for ed in self.editors():
             if ed.isModified() or ed.unsent:
-                self.pane_of(ed).setCurrentWidget(ed)
+                pane = self.pane_of(ed)
+                if pane is not None:
+                    pane.setCurrentWidget(ed)
                 if not self.confirm_close(ed):
                     e.ignore()
                     return

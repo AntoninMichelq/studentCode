@@ -57,7 +57,10 @@ pub fn python() -> Option<Vec<String>> {
     let chosen = crate::settings::globals().python;
     if !chosen.is_empty() {
         let v: Vec<String> = chosen.split_whitespace().map(String::from).collect();
-        if std::path::Path::new(&v[0]).is_file() || which(&v[0]).is_some() { return Some(v); }
+        // une valeur faite uniquement d'espaces ne donne aucun mot (v[0] paniquerait)
+        if let Some(first) = v.first() {
+            if std::path::Path::new(first).is_file() || which(first).is_some() { return Some(v); }
+        }
     }
     if cfg!(windows) {
         if which("py").is_some() {
@@ -201,8 +204,8 @@ pub fn spawn(mut cmd: Command) -> std::io::Result<Running> {
     }
     let mut child = cmd.spawn()?;
     let (tx, rx) = channel();
-    pump(child.stdout.take().unwrap(), tx.clone(), false);
-    pump(child.stderr.take().unwrap(), tx.clone(), true);
+    if let Some(stdout) = child.stdout.take() { pump(stdout, tx.clone(), false); }
+    if let Some(stderr) = child.stderr.take() { pump(stderr, tx.clone(), true); }
     let stdin = child.stdin.take();
     Ok(Running { child, stdin, rx, finished: false })
 }
@@ -222,6 +225,7 @@ fn pump(mut r: impl Read + Send + 'static, tx: Sender<Out>, err: bool) {
                         Err(e) if e.error_len().is_none() => e.valid_up_to(),
                         Err(_) => pending.len(),
                     };
+                    let cut = cut.min(pending.len());
                     let text = String::from_utf8_lossy(&pending[..cut]).to_string();
                     pending.drain(..cut);
                     let _ = tx.send(if err { Out::Stderr(text) } else { Out::Stdout(text) });
@@ -349,6 +353,7 @@ pub static PY_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 pub fn detect_python_version(ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let Some(py) = python() else { return };
+        if py.is_empty() { return; }
         let mut c = std::process::Command::new(&py[0]);
         c.args(&py[1..]).args(["-c", "import sys;print(sys.version.split()[0], sys.prefix != sys.base_prefix)"]);
         #[cfg(windows)]

@@ -277,6 +277,8 @@ impl App {
         let mut close = false;
         let mut chosen: Option<usize> = None;
         let mut remove: Option<usize> = None;
+        let mut hit_enter = false;
+        let mut hit_del = false;
         // clavier : ↑ ↓ (ou Ctrl+j / Ctrl+k / Ctrl+n / Ctrl+p), Entrée, Échap
         ctx.input_mut(|i| {
             let n = pk.shown.len();
@@ -287,8 +289,8 @@ impl App {
             if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) || i.consume_key(egui::Modifiers::CTRL, egui::Key::K) || i.consume_key(egui::Modifiers::CTRL, egui::Key::P) {
                 if n > 0 { pk.sel = (pk.sel + n - 1) % n; }
             }
-            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) && n > 0 { chosen = Some(pk.shown[pk.sel]); }
-            if pk.kind == PickKind::Harpoon && i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) && n > 0 { remove = Some(pk.shown[pk.sel]); }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) { hit_enter = true; }
+            if pk.kind == PickKind::Harpoon && i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) { hit_del = true; }
         });
         let screen = ctx.content_rect();
         let w = (screen.width() * 0.7).clamp(360.0, 900.0);
@@ -312,7 +314,7 @@ impl App {
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                         for (row, &ix) in pk.shown.iter().enumerate() {
-                            let it = &pk.items[ix];
+                            let Some(it) = pk.items.get(ix) else { continue };
                             let sel = row == pk.sel;
                             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
                             if sel || resp.hovered() { ui.painter().rect_filled(rect, 4.0, if sel { p.bg_hl } else { p.bg }); }
@@ -333,6 +335,9 @@ impl App {
                     });
                 });
             });
+        // le filtre a pu changer la liste pendant cette image : l'indice est relu après `refilter`
+        if hit_enter { chosen = pk.shown.get(pk.sel).copied(); }
+        if hit_del { remove = pk.shown.get(pk.sel).copied(); }
         if let Some(ix) = remove {
             if let Some(PickAct::Open(path, _)) = pk.items.get(ix).map(|i| i.act.clone()) {
                 let key = self.root.to_string_lossy().to_string();
@@ -343,7 +348,7 @@ impl App {
             }
         }
         if let Some(ix) = chosen {
-            let act = pk.items[ix].act.clone();
+            if let Some(act) = pk.items.get(ix).map(|i| i.act.clone()) {
             self.picker = None;
             match act {
                 PickAct::Open(path, line) => {
@@ -372,6 +377,7 @@ impl App {
                 }
             }
             return;
+            }
         }
         if !close { self.picker = Some(pk); } else if let Some(d) = self.cur_doc() { d.want_focus = true; }
     }
@@ -446,7 +452,7 @@ impl App {
         let font = FontId::monospace(13.5);
         let row_h = 20.0;
         let cols = if rows.len() > 22 { 2 } else { 1 };
-        let per = rows.len().div_ceil(cols);
+        let per = rows.len().div_ceil(cols).max(1);
         let col_w = 290.0;
         let w = col_w * cols as f32 + 24.0;
         let h = per as f32 * row_h + 64.0;
@@ -496,13 +502,13 @@ impl App {
             L::Keymaps => self.open_picker(PickKind::Keymaps, ""),
             L::HarpoonMenu => self.open_picker(PickKind::Harpoon, ""),
             L::Harpoon(n) => {
-                match self.harpoon_list().get(n - 1).cloned() {
+                match self.harpoon_list().get(n.saturating_sub(1)).cloned() {
                     Some(p) => self.open_file(&p),
                     None => self.say(format!("Harpoon : pas de fichier n°{n} (␣H ajoute le fichier courant)"), self.p.yellow),
                 }
             }
             L::HarpoonAdd => {
-                let path = self.cur().and_then(|i| self.tabs[i].path().map(|p| p.to_path_buf()));
+                let path = self.cur().and_then(|i| self.tabs.get(i)).and_then(|t| t.path().map(|p| p.to_path_buf()));
                 match path {
                     Some(p) => {
                         let key = self.root.to_string_lossy().to_string();
@@ -535,16 +541,15 @@ impl App {
                 }
             }
             L::BufDelete => self.run_action(A::CloseTab, ctx),
-            L::BufOthers => { if let Some(i) = self.cur() { let u = self.tabs[i].uid; self.pane_ops.push(PaneOp::CloseOthers(u)); } }
+            L::BufOthers => { if let Some(i) = self.cur() { if let Some(t) = self.tabs.get(i) { let u = t.uid; self.pane_ops.push(PaneOp::CloseOthers(u)); } } }
             L::QuitAll => self.run_action(A::Quit, ctx),
             L::Terminal => { self.show_bottom = true; self.bottom = Bottom::Terminal(0); self.focus_terminal = true; }
             L::LazyGit => {
                 if crate::runner::which("lazygit").is_some() {
                     self.new_local_terminal(Some(self.root.clone()));
-                    let n = self.terms.len() - 1;
-                    self.terms[n].write(b"lazygit\r");
+                    if let Some(t) = self.terms.last_mut() { t.write(b"lazygit\r"); }
                     self.show_bottom = true;
-                    self.bottom = Bottom::Terminal(n);
+                    self.bottom = Bottom::Terminal(self.terms.len().saturating_sub(1));
                     self.focus_terminal = true;
                 } else {
                     self.say("lazygit n'est pas installé (sudo apt install lazygit, ou scoop install lazygit sous Windows)", self.p.yellow);
@@ -602,7 +607,7 @@ impl App {
     /// que dans un volet : avec un seul onglet, il n'y a rien à mettre de l'autre côté.
     fn split_current(&mut self, below: bool) {
         let Some(i) = self.cur() else { return };
-        let (u, pa) = (self.tabs[i].uid, self.tabs[i].pane);
+        let Some((u, pa)) = self.tabs.get(i).map(|t| (t.uid, t.pane)) else { return };
         if self.tabs.iter().filter(|t| t.pane == pa).count() < 2 {
             self.vim_msg("Un seul onglet dans ce volet : ouvre un autre fichier (␣␣) pour scinder");
             return;
@@ -655,13 +660,13 @@ impl App {
         use crate::settings::Action as A;
         let (name, arg) = match cmd.split_once(' ') { Some((a, b)) => (a, b.trim()), None => (cmd, "") };
         let Some(i) = self.cur() else { return };
-        let dirty = self.tabs[i].dirty();
+        let dirty = self.tabs.get(i).map(|t| t.dirty()).unwrap_or(false);
         match name {
             "w" | "write" => {
                 if !arg.is_empty() {
                     let p = self.resolve(arg);
-                    if let Some(d) = self.tabs[i].doc_mut() { d.remote = None; d.untitled = 0; let r = d.save_as(p); self.report_save(r); }
-                } else if self.tabs[i].doc().map(|d| d.path.is_none() && d.remote.is_none()).unwrap_or(false) {
+                    if let Some(d) = self.tabs.get_mut(i).and_then(|t| t.doc_mut()) { d.remote = None; d.untitled = 0; let r = d.save_as(p); self.report_save(r); }
+                } else if self.tabs.get(i).and_then(|t| t.doc()).map(|d| d.path.is_none() && d.remote.is_none()).unwrap_or(false) {
                     self.run_action(A::SaveAs, ctx);
                 } else { self.save_tab(i); }
             }
@@ -678,11 +683,11 @@ impl App {
             "wqa" | "xa" | "wqall" | "xall" => { self.run_action(A::SaveAll, ctx); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
             "e" | "edit" => {
                 if arg.is_empty() {
-                    if let Some(d) = self.tabs[i].doc_mut() { d.reload_if_changed(); }
+                    if let Some(d) = self.tabs.get_mut(i).and_then(|t| t.doc_mut()) { d.reload_if_changed(); }
                 } else { let p = self.resolve(arg); self.open_file(&p); }
             }
             "e!" | "edit!" => {
-                if let Some(d) = self.tabs[i].doc_mut() {
+                if let Some(d) = self.tabs.get_mut(i).and_then(|t| t.doc_mut()) {
                     if let Some(p) = d.path.clone() { if let Ok(t) = std::fs::read_to_string(&p) { d.replace_all(&t, ctx); } }
                 }
             }
@@ -719,9 +724,18 @@ impl App {
 
     /// Chemin tapé dans « :e » / « :w » : relatif au dossier du fichier, sinon au dossier ouvert.
     fn resolve(&self, arg: &str) -> PathBuf {
-        let p = PathBuf::from(arg.replace('~', &std::env::var("HOME").unwrap_or_default()));
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let p = if arg == "~" {
+            home.unwrap_or_else(|| PathBuf::from(arg))
+        } else if let Some(rest) = arg.strip_prefix("~/").or_else(|| arg.strip_prefix("~\\")) {
+            home.map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(arg))
+        } else {
+            PathBuf::from(arg)
+        };
         if p.is_absolute() { return p; }
-        let base = self.cur().and_then(|i| self.tabs[i].path().and_then(|f| f.parent().map(|d| d.to_path_buf()))).unwrap_or(self.root.clone());
+        let base = self.cur().and_then(|i| self.tabs.get(i))
+            .and_then(|t| t.path().and_then(|f| f.parent().map(|d| d.to_path_buf())))
+            .unwrap_or(self.root.clone());
         if base.join(&p).exists() { base.join(p) } else { self.root.join(p) }
     }
 }

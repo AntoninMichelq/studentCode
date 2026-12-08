@@ -255,6 +255,9 @@ impl Doc {
               error_line: Option<usize>, show_breakpoints: bool, o: &EditorOpts) -> EditorEvents {
         let mut events = EditorEvents::default();
         let (cw, row_h) = ui.fonts_mut(|f| (f.glyph_width(font, '0'), f.row_height(font)));
+        // jamais de largeur/hauteur nulle, négative ou infinie : sinon division par zéro / boucles infinies
+        let cw = if cw.is_finite() { cw.max(1.0) } else { 1.0 };
+        let row_h = if row_h.is_finite() { row_h.max(1.0) } else { 1.0 };
         let lines = self.text.matches('\n').count() + 1;
         // un changement du nombre de lignes déplace les blocs : on déplie tout
         if lines != self.lines_before { self.folded.clear(); self.lines_before = lines; }
@@ -287,7 +290,7 @@ impl Doc {
         if !o.vim && self.vim.mode != crate::vim::Mode::Insert { self.vim = crate::vim::Vim::new(); self.vim.mode = crate::vim::Mode::Insert; }
         if o.vim && self.vim.mode == crate::vim::Mode::Insert && self.vim_set.is_none() && !focused { self.vim.mode = crate::vim::Mode::Normal; }
         if o.vim && focused {
-            let page = (ui.available_height() / row_h).max(4.0) as usize;
+            let page = (ui.available_height().max(0.0) / row_h).max(4.0) as usize;
             self.vim_input(ui, te_id, o, page, &mut events);
         }
         let vim_normal = o.vim && self.vim.mode != crate::vim::Mode::Insert;
@@ -409,7 +412,7 @@ impl Doc {
                 .frame(egui::Frame::NONE)
                 .margin(egui::Margin { left: 0, right: 6, top: 2, bottom: 2 })
                 .desired_width(f32::INFINITY)
-                .desired_rows((text_rect.height() / row_h) as usize)
+                .desired_rows((text_rect.height().max(0.0) / row_h) as usize)
                 .lock_focus(true)
                 .layouter(&mut layouter)
                 .show(ui);
@@ -453,7 +456,7 @@ impl Doc {
         };
         let line_of_row = |row: usize| -> usize { starts.partition_point(|&s| s <= row).max(1) };
         // première ligne visible
-        let first_vis = line_of_row(galley.rows.partition_point(|r| r.pos.y + r.rect().height() < offset.y)) - 1;
+        let first_vis = line_of_row(galley.rows.partition_point(|r| r.pos.y + r.rect().height() < offset.y)).saturating_sub(1);
         let line_rect = |line: usize| -> Rect {
             let (y, h) = row_y(line);
             Rect::from_min_size(egui::pos2(text_rect.min.x, y), Vec2::new(text_rect.width().max(4000.0), h))
@@ -479,7 +482,7 @@ impl Doc {
         // guides d'indentation en pointillés, à partir du 2e niveau (comme QScintilla)
         if o.indent_guides {
             let unit = self.indent_unit();
-            let count = (text_rect.height() / row_h) as usize + 3;
+            let count = ((text_rect.height().max(0.0) / row_h) as usize).saturating_add(3);
             for (k, l) in self.text.split('\n').enumerate().skip(first_vis).take(count) {
                 let line = k + 1;
                 let Some(ind) = indent_of(l) else { continue };
@@ -562,11 +565,11 @@ impl Doc {
         // marges : numéros, points d'arrêt / ligne du débogueur, flèches de pliage
         let painter = ui.painter_at(gutter_rect);
         painter.rect_filled(gutter_rect, 0.0, p.bg);
-        let visible = (gutter_rect.height() / row_h).ceil() as usize + 2;
+        let visible = ((gutter_rect.height().max(0.0) / row_h).ceil() as usize).saturating_add(2);
         let headers: std::collections::HashMap<usize, usize> = folds.iter().copied().collect();
         let mut shown = 0;
         let mut i = first_vis;
-        while i < lines && shown < visible + 200 {
+        while i < lines && shown < visible.saturating_add(200) {
             let line = i + 1;
             i += 1;
             let (y, rh) = row_y(line);
@@ -818,7 +821,7 @@ impl Doc {
                 let (lo, hi) = (a.min(cur), a.max(cur));
                 let chars: Vec<char> = self.text.chars().collect();
                 let ls = chars[..lo].iter().rposition(|c| *c == '\n').map(|p| p + 1).unwrap_or(0);
-                let le = chars[hi.min(n)..].iter().position(|c| *c == '\n').map(|p| p + hi + 1).unwrap_or(n);
+                let le = chars[hi.min(n)..].iter().position(|c| *c == '\n').map(|p| (p + hi + 1).min(n)).unwrap_or(n);
                 if cur >= a { CCursorRange::two(CCursor::new(CharIndex(ls)), CCursor::new(CharIndex(le))) }
                 else { CCursorRange::two(CCursor::new(CharIndex(le)), CCursor::new(CharIndex(ls))) }
             }
@@ -919,7 +922,7 @@ impl Doc {
                         let prev = self.text[ps..ls - 1].to_string();
                         self.text.replace_range(ps..le, &format!("{block}\n{prev}"));
                         let d = prev.chars().count() + 1;
-                        CCursorRange::two(CCursor::new(CharIndex(a - d)), CCursor::new(CharIndex(b - d)))
+                        CCursorRange::two(CCursor::new(CharIndex(a.saturating_sub(d))), CCursor::new(CharIndex(b.saturating_sub(d))))
                     }
                     EditCmd::MoveLineDown if le < self.text.len() => {
                         undoer.add_undo(&before);
@@ -927,7 +930,7 @@ impl Doc {
                         let next = self.text[le + 1..ne].to_string();
                         self.text.replace_range(ls..ne, &format!("{next}\n{block}"));
                         let d = next.chars().count() + 1;
-                        CCursorRange::two(CCursor::new(CharIndex(a + d)), CCursor::new(CharIndex(b + d)))
+                        CCursorRange::two(CCursor::new(CharIndex(a.saturating_add(d))), CCursor::new(CharIndex(b.saturating_add(d))))
                     }
                     _ => range,
                 }
@@ -1031,26 +1034,30 @@ impl Doc {
             let new_block: String = if comment {
                 let mark = if lc.is_empty() { bo } else { lc };
                 let close = if lc.is_empty() { bc } else { "" };
-                let all = block.lines().filter(|l| !l.trim().is_empty())
-                    .all(|l| l.trim_start().starts_with(mark));
-                block.lines().map(|l| {
-                    if l.trim().is_empty() { return l.to_string(); }
-                    let ind = l.len() - l.trim_start().len();
-                    if all {
-                        let rest = &l[ind + mark.len()..];
-                        let rest = rest.strip_prefix(' ').unwrap_or(rest);
-                        let rest = if close.is_empty() { rest } else { rest.trim_end().strip_suffix(close).unwrap_or(rest).trim_end() };
-                        format!("{}{}", &l[..ind], rest)
-                    } else if close.is_empty() {
-                        format!("{}{} {}", &l[..ind], mark, &l[ind..])
-                    } else {
-                        format!("{}{} {} {}", &l[..ind], mark, &l[ind..], close)
-                    }
-                }).collect::<Vec<_>>().join("\n")
+                // langage sans commentaire connu : ne rien changer
+                if mark.is_empty() { block.clone() } else {
+                    let all = block.lines().filter(|l| !l.trim().is_empty())
+                        .all(|l| l.trim_start().starts_with(mark));
+                    block.lines().map(|l| {
+                        if l.trim().is_empty() { return l.to_string(); }
+                        let ind = l.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                        if all {
+                            let base = l.get(ind..).unwrap_or("");
+                            let rest = base.strip_prefix(mark).unwrap_or(base);
+                            let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                            let rest = if close.is_empty() { rest } else { rest.trim_end().strip_suffix(close).unwrap_or(rest).trim_end() };
+                            format!("{}{}", &l[..ind], rest)
+                        } else if close.is_empty() {
+                            format!("{}{} {}", &l[..ind], mark, l.get(ind..).unwrap_or(""))
+                        } else {
+                            format!("{}{} {} {}", &l[..ind], mark, l.get(ind..).unwrap_or(""), close)
+                        }
+                    }).collect::<Vec<_>>().join("\n")
+                }
             } else if untab {
                 block.lines().map(|l| {
                     let n = l.chars().take(o.tab_width.max(1)).take_while(|c| *c == ' ').count();
-                    if n == 0 && l.starts_with('\t') { l[1..].to_string() } else { l[n..].to_string() }
+                    if n == 0 && l.starts_with('\t') { l.get(1..).unwrap_or("").to_string() } else { l.get(n..).unwrap_or("").to_string() }
                 }).collect::<Vec<_>>().join("\n")
             } else {
                 block.lines().map(|l| if l.is_empty() { String::new() } else { format!("{unit}{l}") }).collect::<Vec<_>>().join("\n")

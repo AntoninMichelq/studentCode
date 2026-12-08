@@ -81,7 +81,10 @@ impl Layout {
     fn load(s: &LayoutSave) -> Layout {
         match s {
             LayoutSave::Leaf(p) => Layout::Leaf(*p),
-            LayoutSave::Split(v, r, a, b) => Layout::Split { vertical: *v, ratio: *r, a: Box::new(Layout::load(a)), b: Box::new(Layout::load(b)) },
+            LayoutSave::Split(v, r, a, b) => {
+                let r = if (*r).is_finite() { (*r).clamp(0.12, 0.88) } else { 0.5 };
+                Layout::Split { vertical: *v, ratio: r, a: Box::new(Layout::load(a)), b: Box::new(Layout::load(b)) }
+            }
         }
     }
     fn save_debug(&self) -> String {
@@ -386,7 +389,7 @@ impl App {
         let sess: SessionFile = raw_sess.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         // premier lancement : on reprend le thème choisi dans la version Python s'il y en a un
         let theme_name = if sess.theme.is_empty() { theme::DEFAULT_THEME.to_string() } else { sess.theme.clone() };
-        let font_size = if sess.font_size >= 9.0 { sess.font_size } else { 14.67 }; // 11 pt, comme la version Python
+        let font_size = if sess.font_size.is_finite() && sess.font_size >= 9.0 { sess.font_size.clamp(9.0, 28.0) } else { 14.67 }; // 11 pt, comme la version Python
         let p = theme::palette(&theme_name);
         theme::apply(&cc.egui_ctx, &p, font_size);
         let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
@@ -426,8 +429,7 @@ impl App {
             Some(a) => {
                 let a = dunce(&a);
                 if let Some(parent) = a.parent() {
-                    let keep = sess.root.as_ref().map(|r| a.starts_with(r)).unwrap_or(false);
-                    app.set_root(if keep { sess.root.clone().unwrap() } else { parent.to_path_buf() });
+                    app.set_root(if let Some(r) = sess.root.clone().filter(|r| a.starts_with(r)) { r } else { parent.to_path_buf() });
                 }
                 app.open_file(&a);
             }
@@ -446,7 +448,7 @@ impl App {
                 for (f, pane) in &sess.files {
                     let pdf = f.extension().map(|e| e.eq_ignore_ascii_case("pdf")).unwrap_or(false);
                     if f.exists() && !(pdf && !app.pdf_module) {
-                        app.focus_pane = if ps.contains(pane) { *pane } else { ps[0] };
+                        app.focus_pane = if ps.contains(pane) { *pane } else { ps.first().copied().unwrap_or(0) };
                         app.open_file(f);
                     }
                 }
@@ -455,7 +457,7 @@ impl App {
                         app.pane_active.insert(*pane, t.uid);
                     }
                 }
-                app.focus_pane = if ps.contains(&sess.focus) { sess.focus } else { ps[0] };
+                app.focus_pane = if ps.contains(&sess.focus) { sess.focus } else { ps.first().copied().unwrap_or(0) };
                 app.cleanup_panes();
             }
         }
@@ -542,7 +544,7 @@ impl App {
         self.recent.insert(0, dir.clone());
         self.recent.truncate(8);
         self.explorer.refresh();
-        self.terms[0].cd(&dir); // le terminal suit le dossier ouvert
+        if let Some(t) = self.terms.first_mut() { t.cd(&dir); } // le terminal suit le dossier ouvert
     }
 
     fn open_folder_dialog(&mut self) {
@@ -586,6 +588,7 @@ impl App {
     }
 
     fn activate(&mut self, i: usize) {
+        if i >= self.tabs.len() { return; }
         let (pane, uid) = (self.tabs[i].pane, self.tabs[i].uid);
         if let Some(old) = self.pane_active.get(&self.focus_pane).copied() { if old != uid { self.prev_tab = Some(old); } }
         self.pane_active.insert(pane, uid);
@@ -648,6 +651,7 @@ impl App {
     }
 
     fn save_tab(&mut self, i: usize) -> bool {
+        if i >= self.tabs.len() { return true; }
         let trim = self.cfg.trim_on_save;
         let Some(d) = self.tabs[i].doc_mut() else { return true };
         if trim { d.trim_trailing(); }
@@ -753,12 +757,13 @@ impl App {
             let Some(empty) = panes.iter().find(|p| !self.tabs.iter().any(|t| t.pane == **p)).copied() else { break };
             self.layout.remove(empty);
             self.pane_active.remove(&empty);
-            if self.focus_pane == empty { self.focus_pane = self.panes()[0]; }
+            if self.focus_pane == empty { self.focus_pane = self.panes().first().copied().unwrap_or(0); }
         }
         let panes = self.panes();
-        if !panes.contains(&self.focus_pane) { self.focus_pane = panes[0]; }
+        if !panes.contains(&self.focus_pane) { self.focus_pane = panes.first().copied().unwrap_or(0); }
+        let fallback = panes.first().copied().unwrap_or(0);
         for t in self.tabs.iter_mut() {
-            if !panes.contains(&t.pane) { t.pane = panes[0]; }
+            if !panes.contains(&t.pane) { t.pane = fallback; }
         }
     }
 
@@ -863,7 +868,7 @@ impl App {
         if self.tabs[i].doc().map(|d| d.path.is_none()).unwrap_or(true) && !self.save_tab(i) {
             return;
         }
-        let path = self.tabs[i].doc().and_then(|d| d.path.clone()).unwrap();
+        let Some(path) = self.tabs.get(i).and_then(|t| t.doc()).and_then(|d| d.path.clone()) else { return };
         let folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let is_py = path.extension().map(|e| e == "py" || e == "pyw").unwrap_or(false);
         self.clear_output_for_run();
@@ -875,7 +880,8 @@ impl App {
         let cmd;
         if is_py && self.module.is_some() {
             let Some(py) = py else { self.out(runner::PYTHON_MISSING, OutKind::Error); return };
-            let module = self.module.clone().unwrap();
+            if py.is_empty() { self.out(runner::PYTHON_MISSING, OutKind::Error); return; }
+            let Some(module) = self.module.clone() else { return };
             let mut c = std::process::Command::new(&py[0]);
             c.args(&py[1..]).arg("-u");
             if debug {
@@ -1094,7 +1100,7 @@ impl App {
             }
             Action::Delete(p) => self.dialog = Some(Dialog::Delete(p)),
             Action::Terminal(d) => {
-                self.terms[0].cd(&d);
+                if let Some(t) = self.terms.first_mut() { t.cd(&d); }
                 self.show_bottom = true;
                 self.bottom = Bottom::Terminal(0);
             }
@@ -1184,7 +1190,7 @@ impl App {
             Bottom::Terminal(n) if n > 0 && n < self.terms.len() => {
                 let mut t = self.terms.remove(n);
                 t.kill();
-                if let Bottom::Terminal(k) = self.bottom { if k >= n { self.bottom = Bottom::Terminal(k.saturating_sub(1).min(self.terms.len() - 1)); } }
+                if let Bottom::Terminal(k) = self.bottom { if k >= n { self.bottom = Bottom::Terminal(k.saturating_sub(1).min(self.terms.len().saturating_sub(1))); } }
             }
             Bottom::Ssh(i, n) if n > 0 => {
                 let Some(s) = self.sessions.get_mut(i) else { return };
@@ -1192,7 +1198,7 @@ impl App {
                 let mut t = s.terms.remove(n);
                 t.kill();
                 let len = s.terms.len();
-                if let Bottom::Ssh(k, m) = self.bottom { if k == i && m >= n { self.bottom = Bottom::Ssh(i, m.saturating_sub(1).min(len - 1)); } }
+                if let Bottom::Ssh(k, m) = self.bottom { if k == i && m >= n { self.bottom = Bottom::Ssh(i, m.saturating_sub(1).min(len.saturating_sub(1))); } }
             }
             _ => {}
         }
@@ -1207,7 +1213,7 @@ impl App {
                 self.side = SideTab::Ssh;
                 return;
             }
-            self.sessions.remove(i);
+            self.disconnect(i);
         }
         // VPN du lab d'abord
         if !lab.vpn.is_empty() && password.is_none() {
@@ -1261,9 +1267,9 @@ impl App {
                 events.push((i, r));
             }
         }
-        let mut refused: Option<usize> = None;
+        let mut refused: Vec<usize> = Vec::new();
         for (i, r) in events {
-            if refused == Some(i) { continue; }
+            if refused.contains(&i) { continue; }
             let Some(s) = self.sessions.get_mut(i) else { continue };
             let lab = s.conn.lab.clone();
             match r {
@@ -1284,7 +1290,7 @@ impl App {
                     if failed_auth {
                         // la session est retirée après la boucle (les numéros des autres restent valables)
                         crate::secrets::delete(&lab.key());
-                        refused = Some(i);
+                        refused.push(i);
                         self.dialog = Some(Dialog::Password { lab: lab.clone(), pw: String::new(), save: lab.save_password,
                             why: "Mot de passe refusé — réessaie.".into() });
                         continue;
@@ -1339,7 +1345,11 @@ impl App {
                 Resp::Closed => { s.connected = false; }
             }
         }
-        if let Some(i) = refused { self.disconnect(i); }
+        if !refused.is_empty() {
+            refused.sort_unstable();
+            refused.dedup();
+            for i in refused.into_iter().rev() { self.disconnect(i); }
+        }
         if let Some(rx) = &self.diag {
             if let Ok(msg) = rx.try_recv() {
                 self.diag = None;
@@ -1389,7 +1399,7 @@ impl App {
         }
         let done = self.vpn_job.as_ref().and_then(|(j, _, _)| j.rx.try_recv().ok());
         if let Some(r) = done {
-            let (job, lab, v) = self.vpn_job.take().unwrap();
+            let Some((job, lab, v)) = self.vpn_job.take() else { return };
             match r {
                 Ok(msg) => {
                     self.vpn_status = msg;
@@ -1468,7 +1478,11 @@ impl App {
                 }
             }
         }
-        if self.pkg_log.len() > 40_000 { self.pkg_log.drain(..20_000); }
+        if self.pkg_log.len() > 40_000 {
+            let mut cut = 20_000.min(self.pkg_log.len());
+            while cut < self.pkg_log.len() && !self.pkg_log.is_char_boundary(cut) { cut += 1; }
+            self.pkg_log.drain(..cut);
+        }
         if relist { self.pip_list(); }
     }
 
@@ -1574,7 +1588,7 @@ impl App {
             }
             A::ZoomIn => self.zoom(1.0, ctx),
             A::ZoomOut => self.zoom(-1.0, ctx),
-            A::ZoomReset => { self.font_size = 14.67; }
+            A::ZoomReset => { self.font_size = 14.67; theme::apply(ctx, &self.p, self.font_size); }
             A::Libs => {
                 if self.module.is_some() {
                     self.libs_open = !self.libs_open;
@@ -1611,6 +1625,7 @@ impl App {
     }
 
     fn toggle_breakpoint(&mut self, i: usize, line: usize) {
+        if i >= self.tabs.len() { return; }
         let Some(d) = self.tabs[i].doc_mut() else { return };
         let on = !d.breakpoints.remove(&line);
         if on { d.breakpoints.insert(line); }
@@ -1618,7 +1633,7 @@ impl App {
     }
 
     fn sync_breakpoint(&mut self, i: usize, line: usize) {
-        let Some(d) = self.tabs[i].doc() else { return };
+        let Some(d) = self.tabs.get(i).and_then(|t| t.doc()) else { return };
         let on = d.breakpoints.contains(&line);
         if let (Some(s), Some(p)) = (self.dbg.as_mut(), d.path.clone()) {
             s.set_break(&p, line, on);

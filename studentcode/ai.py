@@ -76,11 +76,11 @@ def _request(url, headers, body=None, timeout=120):
 
 
 def base_url(conn):
-    return (conn.get("base") or BASES.get(conn["kind"], "")).rstrip("/")
+    return (conn.get("base") or BASES.get(conn.get("kind", ""), "")).rstrip("/")
 
 
 def list_models(conn, key):
-    kind = conn["kind"]
+    kind = conn.get("kind", "")
     if kind == "anthropic":
         d = _request(BASES["anthropic"] + "/models?limit=100",
                      {"x-api-key": key, "anthropic-version": "2023-06-01"}, timeout=30)
@@ -110,7 +110,7 @@ def pick_model(kind, models):
 
 def chat(conn, key, system, messages):
     """Envoie la discussion et renvoie le texte de la réponse."""
-    kind, model = conn["kind"], conn.get("model", "")
+    kind, model = conn.get("kind", ""), conn.get("model", "")
     if not model:
         raise ApiError("aucun modèle choisi pour cette connexion (Connexions IA → Charger les modèles)")
     if kind == "anthropic":
@@ -182,7 +182,9 @@ def key_store():
 
 
 def get_key(conn):
-    cid = conn["id"]
+    cid = conn.get("id")
+    if not cid:
+        return ""
     return _session_keys.get(cid) or pw_get("ai-" + cid) or _file_keys().get(cid, "")
 
 
@@ -313,8 +315,9 @@ class ConnDialog(QDialog):
         self.list.blockSignals(True)
         self.list.clear()
         for c in self.conns:
-            it = QListWidgetItem(icon("globe" if c["kind"] == "web" else "key", BLUE if c["kind"] == "web" else YELLOW),
-                                 c["name"])
+            kind = c.get("kind", "web")
+            it = QListWidgetItem(icon("globe" if kind == "web" else "key", BLUE if kind == "web" else YELLOW),
+                                 c.get("name", "Connexion"))
             self.list.addItem(it)
         self.list.blockSignals(False)
         self.cur = None
@@ -325,7 +328,12 @@ class ConnDialog(QDialog):
         c = self.cur
         if c is None:
             return
-        c["kind"] = self.kind.currentData()
+        kind = self.kind.currentData()
+        if kind not in KINDS:
+            kind = c.get("kind")
+        if kind not in KINDS:
+            kind = "web"
+        c["kind"] = kind
         c["name"] = self.name.text().strip() or KINDS[c["kind"]][0]
         c["site"] = self.site.currentText()
         c["base"] = self.base.text().strip()
@@ -343,8 +351,8 @@ class ConnDialog(QDialog):
             return
         c = self.conns[row]
         self.cur = None
-        self.kind.setCurrentIndex(max(self.kind.findData(c["kind"]), 0))
-        self.name.setText(c["name"])
+        self.kind.setCurrentIndex(max(self.kind.findData(c.get("kind", "web")), 0))
+        self.name.setText(c.get("name", ""))
         self.site.setCurrentText(c.get("site", WEB_SITES[0]))
         self.key.setText(c.get("_key", ""))
         self.base.setText(c.get("base", ""))
@@ -357,6 +365,8 @@ class ConnDialog(QDialog):
 
     def kind_changed(self, *_):
         kind = self.kind.currentData()
+        if kind not in KINDS:
+            return
         _, need_key, has_base = KINDS[kind]
         web = kind == "web"
         auto = {"openai": "ChatGPT (OpenAI)", "anthropic": "Claude", "gemini": "Gemini", "mistral": "Mistral",
@@ -410,7 +420,7 @@ class ConnDialog(QDialog):
         c = self.cur
         if c is None:
             return None
-        if KINDS[c["kind"]][1] and not self.current_key():
+        if c.get("kind") in KINDS and KINDS[c["kind"]][1] and not self.current_key():
             self.status.setStyleSheet(f"color: {RED};")
             self.status.setText("Colle d'abord ta clé d'API.")
             return None
@@ -447,7 +457,7 @@ class ConnDialog(QDialog):
             keep = self.model.currentText().strip()
             self.model.clear()
             self.model.addItems(res)
-            self.model.setCurrentText(keep if keep in res else pick_model(c["kind"], res))
+            self.model.setCurrentText(keep if keep in res else pick_model(c.get("kind", ""), res))
             self.status.setText(f"{len(res)} modèles disponibles." if res else "Aucun modèle trouvé.")
         else:
             self.status.setText("Connexion valide : le service a répondu.")
@@ -602,15 +612,16 @@ class AiPanel(QWidget):
         self.combo.blockSignals(True)
         self.combo.clear()
         for c in conns:
-            self.combo.addItem(icon("globe" if c["kind"] == "web" else "key",
-                                    BLUE if c["kind"] == "web" else YELLOW), c["name"], c["id"])
+            kind = c.get("kind", "web")
+            self.combo.addItem(icon("globe" if kind == "web" else "key",
+                                    BLUE if kind == "web" else YELLOW), c.get("name", ""), c.get("id", ""))
         self.combo.setCurrentIndex(max(self.combo.findData(want), 0))
         self.combo.blockSignals(False)
         self.conn_changed()
 
     def conn(self):
         cid = self.combo.currentData()
-        return next((c for c in load_conns() if c["id"] == cid), None)
+        return next((c for c in load_conns() if c.get("id") == cid), None)
 
     def conn_changed(self, *_):
         c = self.conn()
@@ -666,7 +677,9 @@ class AiPanel(QWidget):
         if url == "site":
             url = self.sites.get(self.web_site or WEB_SITES[0]) or next(iter(self.sites.values()))
         if self.login_tab is not None and self.login_tab in win.all_tabs() and url:
-            win.pane_of(self.login_tab).setCurrentWidget(self.login_tab)
+            pane = win.pane_of(self.login_tab)
+            if pane is not None:
+                pane.setCurrentWidget(self.login_tab)
             self.login_tab.load(url)
             return self.login_tab
         tab = win.open_url(url, pane=None)
@@ -754,8 +767,8 @@ class AiPanel(QWidget):
     def render(self):
         c = self.conn()
         self.b_setup.setVisible(c is None)
-        web = bool(c and c["kind"] == "web" and self.web_ok() and self.isVisible())
-        self.b_copy.setVisible(not (c and c["kind"] == "web"))
+        web = bool(c and c.get("kind") == "web" and self.web_ok() and self.isVisible())
+        self.b_copy.setVisible(not (c and c.get("kind") == "web"))
         if web:
             return self.show_web(c)
         self.stack.setCurrentWidget(self.view)
@@ -774,11 +787,11 @@ class AiPanel(QWidget):
                 "Avec les offres gratuites, tes messages peuvent servir à améliorer les modèles du service.")
             return
         if not self.shown:
-            if c and c["kind"] == "web":
-                how = (f"Connexion « {c['name']} » : ta question est préparée avec ton code, puis collée "
+            if c and c.get("kind") == "web":
+                how = (f"Connexion « {c.get('name', '')} » : ta question est préparée avec ton code, puis collée "
                        "dans la discussion de l'assistant. Tu envoies toi-même.")
-            elif c and KINDS[c["kind"]][1] and not get_key(c):
-                how = (f"La connexion « {c['name']} » n'a pas encore de clé : clique sur la clé jaune "
+            elif c and c.get("kind") in KINDS and KINDS[c["kind"]][1] and not get_key(c):
+                how = (f"La connexion « {c.get('name', '')} » n'a pas encore de clé : clique sur la clé jaune "
                        "en haut du panneau pour l'ajouter.")
             else:
                 how = "Choisis une action ou pose ta question : la réponse s'affiche ici."
@@ -825,7 +838,7 @@ class AiPanel(QWidget):
         label, block = self.win.ai_context() if self.ctx.isChecked() else ("", "")
         output = self.win.ai_output(force=task == "debug")
         system = self.win.ai_preprompt()
-        if c["kind"] == "web":
+        if c.get("kind") == "web":
             prompt = "\n".join(x for x in (system, "", "Ma demande : " + ask, "", block, output) if x is not None)
             if self.web_ok():
                 self.show_web(c)
@@ -836,8 +849,8 @@ class AiPanel(QWidget):
                 self.input.clear()
             return
         key = get_key(c)
-        if KINDS[c["kind"]][1] and not key:
-            self.shown.append(("error", f"La connexion « {c['name']} » n'a pas de clé d'API. "
+        if c.get("kind") in KINDS and KINDS[c["kind"]][1] and not key:
+            self.shown.append(("error", f"La connexion « {c.get('name', '')} » n'a pas de clé d'API. "
                                         "Clique sur la clé jaune en haut du panneau pour l'ajouter."))
             return self.render()
         content, note = ask, ""

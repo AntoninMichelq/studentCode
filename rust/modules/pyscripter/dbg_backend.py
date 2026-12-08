@@ -76,10 +76,14 @@ class Debugger(bdb.Bdb):
                     continue
                 c = m.get("cmd")
                 if c == "break":
-                    if m["on"]:
-                        self.set_break(m["file"], m["line"])
+                    f = m.get("file")
+                    line = m.get("line")
+                    if f is None or line is None:
+                        continue
+                    if m.get("on"):
+                        self.set_break(f, line)
                     else:
-                        self.clear_break(m["file"], m["line"])
+                        self.clear_break(f, line)
                 elif c == "pause":
                     self.set_step()
                 else:
@@ -156,10 +160,16 @@ class Debugger(bdb.Bdb):
 
     # ------------------------------------------------------------ commandes
     def frame_at(self, i):
+        if not self.frames:
+            return None
         return self.frames[max(0, min(i, len(self.frames) - 1))]
 
     def cmd_vars(self, m):
         f = self.frame_at(m.get("frame", 0))
+        if f is None:
+            self.send({"event": "vars", "frame": m.get("frame", 0),
+                       "locals": [], "globals": []})
+            return
 
         def listing(d):
             out = []
@@ -178,7 +188,12 @@ class Debugger(bdb.Bdb):
 
     def cmd_children(self, m):
         f = self.frame_at(m.get("frame", 0))
-        expr = m["expr"]
+        expr = m.get("expr")
+        req_id = m.get("id")
+        if f is None or not expr:
+            if req_id is not None:
+                self.send({"event": "children", "id": req_id, "items": []})
+            return
         v = eval(expr, f.f_globals, f.f_locals)
         out = []
         if isinstance(v, dict):
@@ -191,13 +206,19 @@ class Debugger(bdb.Bdb):
             for i, val in enumerate(list(v)[:MAX_ITEMS]):
                 out.append(describe("{%d}" % i, val, "list(%s)[%d]" % (expr, i)))
         else:
-            for k, val in list(vars(v).items())[:MAX_ITEMS]:
-                out.append(describe(k, val, "(%s).%s" % (expr, k)))
-        self.send({"event": "children", "id": m["id"], "items": out})
+            d = getattr(v, "__dict__", None)
+            if isinstance(d, dict):
+                for k, val in list(d.items())[:MAX_ITEMS]:
+                    out.append(describe(k, val, "(%s).%s" % (expr, k)))
+        self.send({"event": "children", "id": req_id, "items": out})
 
     def cmd_eval(self, m):
         f = self.frame_at(m.get("frame", 0))
-        src = m["expr"]
+        src = m.get("expr")
+        if f is None or src is None:
+            self.send({"event": "eval", "text": "Aucune frame de débogage disponible.",
+                       "error": True})
+            return
         error = False
         try:
             try:
@@ -221,7 +242,10 @@ def main():
     script = os.path.abspath(sys.argv[3])
     sock = socket.create_connection(("127.0.0.1", port))
     dbg = Debugger(sock, stop_entry)
-    init = json.loads(dbg.rfile.readline())
+    line = dbg.rfile.readline()
+    if not line:
+        os._exit(0)  # l'IDE a fermé la connexion avant l'initialisation
+    init = json.loads(line)
     for f, line in init.get("breaks", []):
         dbg.set_break(f, line)
     threading.Thread(target=dbg.reader, daemon=True).start()
@@ -254,7 +278,7 @@ def main():
             file, line = os.path.abspath(e.filename), e.lineno or 1
         traceback.print_exception(etype, e, tb)
         dbg.send({"event": "exception", "file": file, "line": line,
-                  "text": "%s: %s" % (etype.__name__, e)})
+                  "text": "%s: %s" % (type(e).__name__, e)})
         code = 1
     # le programme est fini : on laisse un interpréteur ouvert sur ses variables
     sys.stdout.flush()

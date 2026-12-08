@@ -97,6 +97,9 @@ impl Explorer {
     }
 
     fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, p: &Palette, actions: &mut Vec<Action>) {
+        // `list()` suit les liens symboliques de dossier : un cycle (a -> b -> a) ferait une
+        // récursion infinie et un débordement de pile. On borne la profondeur.
+        if depth >= 32 { return; }
         let entries: Vec<(PathBuf, String, bool)> = self.list(dir).iter().map(|e| (e.path.clone(), e.name.clone(), e.dir)).collect();
         for (path, name, is_dir) in entries {
             // mêmes mesures que l'arbre Qt de la version Python : lignes de 24 px, flèche, icône, nom

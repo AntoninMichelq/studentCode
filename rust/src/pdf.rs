@@ -82,14 +82,21 @@ impl PdfView {
             PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => "PDF protégé par un mot de passe".to_string(),
             e => format!("PDF illisible : {e}"),
         })?;
-        let sizes = doc.pages().iter().map(|pg| (pg.width().value, pg.height().value)).collect::<Vec<_>>();
+        let sizes = doc.pages().iter().map(|pg| {
+            let (w, h) = (pg.width().value, pg.height().value);
+            // taille de page saine : jamais 0, négative, NaN ou infinie (division par zéro ensuite)
+            (if w.is_finite() && w > 0.0 { w } else { 595.0 },
+             if h.is_finite() && h > 0.0 { h } else { 842.0 })
+        }).collect::<Vec<_>>();
         if sizes.is_empty() {
             return Err("PDF sans page".into());
         }
         let (page, zoom) = positions().get(&path.to_string_lossy().to_string()).copied().unwrap_or((0, 0.0));
+        let saved_zoom = zoom.is_finite() && zoom > 0.0;
+        let zoom = if saved_zoom { zoom.clamp(0.1, 6.0) } else { 1.0 };
         Ok(PdfView {
-            path: path.to_path_buf(), doc, sizes, zoom: if zoom > 0.0 { zoom } else { 1.0 },
-            fit: if zoom > 0.0 { Fit::Free } else { Fit::Width }, dark: false, cache: HashMap::new(),
+            path: path.to_path_buf(), doc, sizes, zoom,
+            fit: if saved_zoom { Fit::Free } else { Fit::Width }, dark: false, cache: HashMap::new(),
             order: VecDeque::new(), page, goto: Some(page), query: String::new(), hits: Vec::new(), hit: 0,
             info: String::new(), bar_until: 0.0, page_in: String::new(), search_open: false, last_width: 0.0,
         })
@@ -100,8 +107,7 @@ impl PdfView {
         let mut m = positions();
         m.insert(self.path.to_string_lossy().to_string(), (self.page, if self.fit == Fit::Free { self.zoom } else { 0.0 }));
         if m.len() > 300 {
-            let k = m.keys().next().cloned().unwrap();
-            m.remove(&k);
+            if let Some(k) = m.keys().next().cloned() { m.remove(&k); }
         }
         if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
         if let Ok(j) = serde_json::to_string(&m) { let _ = std::fs::write(f, j); }
@@ -112,17 +118,27 @@ impl PdfView {
     }
 
     fn texture(&mut self, ctx: &egui::Context, i: usize, ppp: f32) -> Option<egui::TextureHandle> {
+        if !self.zoom.is_finite() || self.zoom <= 0.0 || !ppp.is_finite() || ppp <= 0.0 { return None; }
         let scale = self.zoom * ppp;
+        if !scale.is_finite() || scale <= 0.0 { return None; }
         let key = (i, (scale * 100.0) as u32, self.dark);
         if let Some(t) = self.cache.get(&key) {
             return Some(t.clone());
         }
-        let page = self.doc.pages().get(i as PdfPageIndex).ok()?;
-        let w = (self.sizes[i].0 * scale).round().max(1.0) as i32;
+        if i >= self.sizes.len() { return None; }
+        let idx = PdfPageIndex::try_from(i).ok()?;
+        let page = self.doc.pages().get(idx).ok()?;
+        // largeur de rendu bornée : ni 0 ni extravagante (sinon allocation énorme)
+        let w = (self.sizes[i].0 * scale).round().clamp(1.0, 4096.0) as i32;
+        // page très haute (aspect extrême) : pdfium allouerait un bitmap gigantesque -> OOM
+        let expected_h = w as f32 * (self.sizes[i].1 / self.sizes[i].0);
+        if !expected_h.is_finite() || expected_h > 8192.0 { return None; }
         let cfg = PdfRenderConfig::new().set_target_width(w).render_form_data(true);
         let bmp = page.render_with_config(&cfg).ok()?;
         let (bw, bh) = (bmp.width() as usize, bmp.height() as usize);
         let mut rgba = bmp.as_rgba_bytes();
+        // egui panique si la taille annoncée ne correspond pas au nombre d'octets RGBA
+        if bw == 0 || bh == 0 || rgba.len() != bw.saturating_mul(bh).saturating_mul(4) { return None; }
         if self.dark {
             // mode sombre : couleurs inversées (texte clair sur fond sombre)
             for px in rgba.chunks_exact_mut(4) {
@@ -154,9 +170,17 @@ impl PdfView {
             let Ok(s) = text.search(&q, &opts) else { continue };
             let h = page.height().value;
             while let Some(segs) = s.find_next() {
-                let rects: Vec<Rect> = segs.iter().map(|seg| {
+                let rects: Vec<Rect> = segs.iter().filter_map(|seg| {
                     let b = seg.bounds();
-                    Rect::from_min_max(egui::pos2(b.left().value, h - b.top().value), egui::pos2(b.right().value, h - b.bottom().value))
+                    // page tournée : normaliser pour que min <= max (from_min_max panique sinon)
+                    let (l, r) = (b.left().value, b.right().value);
+                    let (top, bot) = (b.top().value, b.bottom().value);
+                    let x0 = l.min(r);
+                    let x1 = l.max(r);
+                    let y0 = (h - top).min(h - bot);
+                    let y1 = (h - top).max(h - bot);
+                    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) { return None; }
+                    Some(Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)))
                 }).collect();
                 self.hits.push((i, rects));
                 if self.hits.len() > 5000 { break; }
@@ -167,25 +191,29 @@ impl PdfView {
     }
 
     fn page_text(&self, i: usize) -> String {
-        self.doc.pages().get(i as PdfPageIndex).ok().and_then(|p| p.text().ok().map(|t| t.all())).unwrap_or_default()
+        let Ok(idx) = PdfPageIndex::try_from(i) else { return String::new(); };
+        self.doc.pages().get(idx).ok().and_then(|p| p.text().ok().map(|t| t.all())).unwrap_or_default()
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let n = self.sizes.len();
+        if n == 0 { return; }
         let area = ui.available_rect_before_wrap();
         let avail = ui.available_size();
         if (avail.x - self.last_width).abs() > 1.0 { self.last_width = avail.x; }
         let gap = 12.0;
-        let maxw = self.sizes.iter().map(|s| s.0).fold(0.0, f32::max);
+        let maxw = self.sizes.iter().map(|s| s.0).fold(0.0, f32::max).max(1.0);
         match self.fit {
             Fit::Width => self.zoom = ((avail.x - 40.0) / maxw).clamp(0.2, 6.0),
             Fit::Page => {
                 let (w, h) = self.sizes[self.page.min(n - 1)];
+                let (w, h) = (w.max(1.0), h.max(1.0));
                 self.zoom = ((avail.x - 40.0) / w).min((avail.y - 2.0 * gap) / h).clamp(0.1, 6.0);
             }
             Fit::Free => {}
         }
+        if !self.zoom.is_finite() { self.zoom = 1.0; }
         // zoom à la molette avec Ctrl
         if ui.rect_contains_pointer(ui.max_rect()) {
             let z = ui.input(|i| i.zoom_delta());
@@ -245,15 +273,17 @@ impl PdfView {
         self.page = out.inner;
         // liens : adresse web ou page du document
         if let Some((i, x, y)) = clicked_link {
-            if let Ok(page) = self.doc.pages().get(i as PdfPageIndex) {
-                if let Some(link) = page.links().link_at_point(PdfPoints::new(x), PdfPoints::new(y)) {
-                    match link.action() {
-                        Some(PdfAction::Uri(u)) => { if let Ok(url) = u.uri() { let _ = open::that_detached(url); } }
-                        Some(PdfAction::LocalDestination(d)) => {
-                            if let Ok(pi) = d.destination().and_then(|d| d.page_index()) { self.goto = Some(pi as usize); }
-                        }
-                        _ => {
-                            if let Some(pi) = link.destination().and_then(|d| d.page_index().ok()) { self.goto = Some(pi as usize); }
+            if let Ok(idx) = PdfPageIndex::try_from(i) {
+                if let Ok(page) = self.doc.pages().get(idx) {
+                    if let Some(link) = page.links().link_at_point(PdfPoints::new(x), PdfPoints::new(y)) {
+                        match link.action() {
+                            Some(PdfAction::Uri(u)) => { if let Ok(url) = u.uri() { let _ = open::that_detached(url); } }
+                            Some(PdfAction::LocalDestination(d)) => {
+                                if let Ok(pi) = d.destination().and_then(|d| d.page_index()) { self.goto = Some(pi as usize); }
+                            }
+                            _ => {
+                                if let Some(pi) = link.destination().and_then(|d| d.page_index().ok()) { self.goto = Some(pi as usize); }
+                            }
                         }
                     }
                 }

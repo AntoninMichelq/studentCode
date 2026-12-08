@@ -361,6 +361,8 @@ class SSH(QObject):
         return {"home": self.sftp.normalize("."), "cleaned": cleaned}
 
     def exec_(self, cmd, timeout=15):
+        if self.client is None:
+            raise RuntimeError("Non connecté")
         _, out, _ = self.client.exec_command(cmd, timeout=timeout)
         data = out.read().decode("utf-8", "replace")
         return data, out.channel.recv_exit_status()
@@ -405,6 +407,8 @@ class SSH(QObject):
         def work():
             rc = -1
             try:
+                if self.client is None:
+                    raise RuntimeError("Non connecté")
                 ch = self.client.get_transport().open_session(timeout=10)
                 ch.get_pty(term="dumb", width=200, height=50)
                 ch.exec_command(cmd)
@@ -442,6 +446,8 @@ class SSH(QObject):
     def start_shell(self, cols=200, rows=50, kind="xterm-256color"):
         def work():
             try:
+                if self.client is None:
+                    raise RuntimeError("Non connecté")
                 ch = self.client.invoke_shell(term=kind, width=cols, height=rows)
                 self.shell_ch = ch
                 self.shell_ready.emit()
@@ -1170,7 +1176,7 @@ class RemotePanel(QWidget):
                 self.busy = False
                 self.btn.setEnabled(True)
                 self.pending_pw = None
-                self.set_status("VPN : " + msg.splitlines()[0], RED)
+                self.set_status("VPN : " + (msg.splitlines() or [""])[0], RED)
                 self.log("VPN impossible à activer : " + msg, RED)
             vp.ensure_up(vpn_name, lambda: self.start_connect(lab, password), vpn_failed, host=lab["host"])
             return
@@ -1327,6 +1333,8 @@ class RemotePanel(QWidget):
         self.ssh.submit(lambda: self.listing(path), ok=ok, err=self.fail)
 
     def listing(self, path):
+        if self.ssh.sftp is None:
+            raise OSError("Non connecté")
         out = []
         for a in self.ssh.sftp.listdir_attr(path):
             is_dir = stat.S_ISDIR(a.st_mode or 0)
@@ -1381,6 +1389,7 @@ class RemotePanel(QWidget):
         """Déplace des fichiers ou dossiers vers `dest` sur la machine."""
         if not self.connected():
             return
+        lab_id = self.lab["id"] if self.lab is not None else None
         todo, skipped = [], []
         for src in paths:
             name = posixpath.basename(src)
@@ -1396,6 +1405,8 @@ class RemotePanel(QWidget):
             return
 
         def work():
+            if self.ssh.sftp is None:
+                raise OSError("Non connecté")
             done, errors = [], list(skipped)
             for src, target in todo:
                 try:
@@ -1415,7 +1426,7 @@ class RemotePanel(QWidget):
             done, errors = res
             for src, target in done:   # les onglets ouverts suivent le fichier déplacé
                 for ed in self.win.editors():
-                    if ed.remote_lab == self.lab["id"] and ed.remote and \
+                    if lab_id is not None and ed.remote_lab == lab_id and ed.remote and \
                             (ed.remote == src or ed.remote.startswith(src + "/")):
                         ed.remote = target + ed.remote[len(src):]
                         self.win.retitle(ed)
@@ -1435,6 +1446,8 @@ class RemotePanel(QWidget):
             return
 
         def send():
+            if self.ssh.sftp is None:
+                raise OSError("Non connecté")
             for f in files:
                 self.ssh.sftp.put(f, posixpath.join(dest, os.path.basename(f)))
             return len(files)
@@ -1452,6 +1465,8 @@ class RemotePanel(QWidget):
         self.open_remote(path, it.data(0, self.ROLE_SIZE) or 0)
 
     def cache_path(self, rpath):
+        if self.lab is None:
+            raise RuntimeError("Non connecté")
         return os.path.join(CACHE_DIR, self.lab["id"], rpath.lstrip("/"))
 
     def open_remote(self, rpath, size=0):
@@ -1468,17 +1483,22 @@ class RemotePanel(QWidget):
             return
 
         def read():
+            if self.ssh.sftp is None:
+                raise OSError("Non connecté")
             with self.ssh.sftp.open(rpath, "rb") as fh:
                 return fh.read()
 
         def ok(data):
+            lab = self.lab
+            if lab is None:
+                return
             os.makedirs(os.path.dirname(local), exist_ok=True)
             with open(local, "wb") as fh:
                 fh.write(data)
             ed = self.win.open_file(local)
             if ed is not None:
-                ed.remote, ed.remote_lab = rpath, self.lab["id"]
-                ed.remote_name = "" if "@" in self.lab["name"] else self.lab["name"]
+                ed.remote, ed.remote_lab = rpath, lab["id"]
+                ed.remote_name = "" if "@" in lab["name"] else lab["name"]
                 self.win.retitle(ed)
                 self.win.update_status()
             elif os.path.splitext(local)[1].lower() not in (".pdf", ".png", ".jpg", ".jpeg", ".gif",
@@ -1495,23 +1515,26 @@ class RemotePanel(QWidget):
 
     def upload(self, ed, then=None):
         """Envoie le contenu d'un éditeur distant sur la machine (après un enregistrement)."""
-        if not self.connected() or ed.remote_lab != self.lab["id"]:
+        if not self.connected() or self.lab is None or ed.remote_lab != self.lab["id"]:
             ed.unsent = True
             self.win.retitle(ed)
             QMessageBox.warning(self, "Non connecté",
                                 "Ce fichier vient d'un lab qui n'est pas connecté.\nIl est gardé en local ; "
                                 "reconnecte-toi puis enregistre à nouveau pour l'envoyer.")
             return
+        lab = self.lab
         data, rpath = ed.text().encode("utf-8"), ed.remote
 
         def write():
+            if self.ssh.sftp is None:
+                raise OSError("Non connecté")
             with self.ssh.sftp.open(rpath, "wb") as fh:
                 fh.write(data)
 
         def ok(_):
             ed.unsent = False
             self.win.retitle(ed)
-            self.win.statusBar().showMessage(f"Envoyé sur {self.lab['name']} : {rpath}", 3000)
+            self.win.statusBar().showMessage(f"Envoyé sur {lab['name']} : {rpath}", 3000)
             if then:
                 then()
 
@@ -1533,13 +1556,14 @@ class RemotePanel(QWidget):
             return
         if win.proc:
             win.kill_proc()
-        if not self.connected() or ed.remote_lab != self.lab["id"]:
+        if not self.connected() or self.lab is None or ed.remote_lab != self.lab["id"]:
             QMessageBox.warning(self, "Non connecté", "Connecte-toi au lab de ce fichier pour l'exécuter.")
             return
+        lab = self.lab
         rpath = ed.remote
         ext = posixpath.splitext(rpath)[1].lower()
         q = shlex.quote
-        base = run_command(rpath, python=f"{self.lab.get('python') or 'python3'} -u", unbuffer=False)
+        base = run_command(rpath, python=f"{lab.get('python') or 'python3'} -u", unbuffer=False)
         if base is None:
             win.statusBar().showMessage(
                 "Je ne sais pas exécuter ce type de fichier : lance-le depuis le Terminal SSH.", 7000)
@@ -1551,7 +1575,7 @@ class RemotePanel(QWidget):
             win.out.out.clear()
             win.bottom.setCurrentWidget(win.out)
             win.bottom.show()
-            win.out.write(f"── Exécution sur {self.lab['name']} : {rpath} ──\n", COMMENT)
+            win.out.write(f"── Exécution sur {lab['name']} : {rpath} ──\n", COMMENT)
             win.rrun = self
             win.set_state("running")
             self.ssh.start_run(cmd)
@@ -1664,7 +1688,10 @@ class RemotePanel(QWidget):
         a_copy = m.addAction("Copier le chemin")
         a_ref = m.addAction(icon("reload", FG), "Actualiser")
         r = m.exec(self.tree.viewport().mapToGlobal(pos))
-        sftp = lambda: self.ssh.sftp
+        def sftp():
+            if self.ssh.sftp is None:
+                raise OSError("Non connecté")
+            return self.ssh.sftp
         done = lambda d: (lambda _=None: self.refresh_dir(d))
         if r is None:
             return

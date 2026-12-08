@@ -110,7 +110,7 @@ impl Buf {
         }
         self.line_start(self.len())
     }
-    fn col(&self, i: usize) -> usize { i - self.line_start(i) }
+    fn col(&self, i: usize) -> usize { i.saturating_sub(self.line_start(i)) }
     fn first_non_blank(&self, i: usize) -> usize {
         let (s, e) = (self.line_start(i), self.line_end(i));
         (s..e).find(|&k| !matches!(self.t[k], ' ' | '\t')).unwrap_or(e)
@@ -121,7 +121,11 @@ impl Buf {
         let (s, e) = (self.line_start(self.cur), self.line_end(self.cur));
         if self.cur >= e && e > s { self.cur = e - 1; }
     }
-    fn get(&self, s: usize, e: usize) -> String { self.t[s.min(self.len())..e.min(self.len())].iter().collect() }
+    fn get(&self, s: usize, e: usize) -> String {
+        let (s, e) = (s.min(self.len()), e.min(self.len()));
+        if s >= e { return String::new(); }
+        self.t[s..e].iter().collect()
+    }
     fn delete(&mut self, s: usize, e: usize) -> String {
         let (s, e) = (s.min(self.len()), e.min(self.len()));
         if s >= e { return String::new(); }
@@ -291,9 +295,10 @@ impl Vim {
                         let fwd = head == "/";
                         let q = if rest.is_empty() { self.last_search.as_ref().map(|s| s.0.clone()).unwrap_or_default() } else { rest.to_string() };
                         if q.is_empty() { return; }
-                        self.last_search = Some((q.clone(), fwd));
+                        let s = (q.clone(), fwd);
+                        self.last_search = Some(s.clone());
                         out.push(Out::Highlight(Some(q)));
-                        if let Some(p) = search(b, b.cur, &self.last_search.clone().unwrap(), false) { b.cur = p; } else { self.not_found(); }
+                        if let Some(p) = search(b, b.cur, &s, false) { b.cur = p; } else { self.not_found(); }
                     }
                     _ => self.ex(b, rest.trim(), out),
                 }
@@ -318,7 +323,7 @@ impl Vim {
         // :s/a/b/g, :%s/a/b/g, :'<,'>s/a/b/g
         let (range, rest) = if let Some(r) = cmd.strip_prefix('%') { ("%", r) }
             else if let Some(r) = cmd.strip_prefix("'<,'>") { ("v", r) } else { ("", cmd) };
-        if let Some(sub) = rest.strip_prefix("s").or_else(|| rest.strip_prefix("substitute")) {
+        if let Some(sub) = rest.strip_prefix("substitute").or_else(|| rest.strip_prefix("s")) {
             if let Some(sep) = sub.chars().next().filter(|c| !c.is_alphanumeric() && *c != ' ') {
                 let parts: Vec<&str> = sub[sep.len_utf8()..].split(sep).collect();
                 let pat = parts.first().copied().unwrap_or("");
@@ -401,7 +406,7 @@ impl Vim {
         match t {
             Target::Line(n) => {
                 let l = b.line_of(b.cur);
-                let last = (l + n - 1).min(b.lines() - 1);
+                let last = l.saturating_add(n).saturating_sub(1).min(b.lines() - 1);
                 let s = b.line_pos(l);
                 let e = b.line_end(b.line_pos(last));
                 Some((s, (e + 1).min(b.len()).max(e), true))
@@ -548,14 +553,14 @@ impl Vim {
             }
             "x" | "X" | "s" | "Del" => {
                 if visual { return self.op_visual(b, if c == "s" { "c" } else { "d" }, out); }
-                let (s, e) = if c == "X" { (b.cur.saturating_sub(n).max(line_s), b.cur) } else { (b.cur, (b.cur + n).min(line_e)) };
+                let (s, e) = if c == "X" { (b.cur.saturating_sub(n).max(line_s), b.cur) } else { (b.cur, b.cur.saturating_add(n).min(line_e)) };
                 if s < e { let t = b.delete(s, e); self.yank(t, false, out); b.cur = s; }
                 if c == "s" { self.mode = Mode::Insert; }
             }
             "S" => { self.mode = Mode::Normal; let t = Target::Line(n); if let Some((s, e, lw)) = self.target_range(b, "c", n, t) { self.operate(b, "c", s, e, lw, out); } }
             "D" | "C" => {
                 if visual { return self.op_visual(b, if c == "D" { "d" } else { "c" }, out); }
-                let e = if n > 1 { b.line_end(b.line_pos((b.line_of(b.cur) + n - 1).min(b.lines() - 1))) } else { line_e };
+                let e = if n > 1 { b.line_end(b.line_pos(b.line_of(b.cur).saturating_add(n).saturating_sub(1).min(b.lines() - 1))) } else { line_e };
                 let t = b.delete(b.cur, e);
                 self.yank(t, false, out);
                 if c == "C" { self.mode = Mode::Insert; }
@@ -572,21 +577,21 @@ impl Vim {
                 let Some(ch) = arg else { return };
                 if visual {
                     let (s, e, _) = self.visual_range(b);
-                    for k in s..e { if b.t[k] != '\n' { b.t[k] = ch; } }
+                    for k in s..e { if k < b.t.len() && b.t[k] != '\n' { b.t[k] = ch; } }
                     b.changed = true;
                     self.leave_visual(b);
                     b.cur = s;
                     return;
                 }
-                if b.cur + n <= line_e {
+                if b.cur.saturating_add(n) <= line_e {
                     let rep: String = std::iter::repeat(ch).take(n).collect();
-                    b.delete(b.cur, b.cur + n);
-                    if ch == '\n' { b.insert(b.cur, "\n"); b.cur += 1; } else { b.insert(b.cur, &rep); b.cur += n - 1; }
+                    b.delete(b.cur, b.cur.saturating_add(n));
+                    if ch == '\n' { b.insert(b.cur, "\n"); b.cur += 1; } else { b.insert(b.cur, &rep); b.cur += n.saturating_sub(1); }
                 }
             }
             "J" | "gJ" => {
                 let (s0, e0) = if visual { let (s, e, _) = self.visual_range(b); self.leave_visual(b); (b.line_of(s), b.line_of(e.saturating_sub(1)).max(b.line_of(s) + 1)) }
-                    else { (b.line_of(b.cur), b.line_of(b.cur) + n.max(2) - 1) };
+                    else { (b.line_of(b.cur), b.line_of(b.cur).saturating_add(n.max(2)).saturating_sub(1)) };
                 for _ in s0..e0.min(b.lines() - 1) {
                     let e = b.line_end(b.line_pos(s0));
                     if e >= b.len() { break; }
@@ -600,7 +605,7 @@ impl Vim {
             }
             "~" => {
                 if visual { return self.op_visual(b, "g~", out); }
-                let e = (b.cur + n).min(line_e);
+                let e = b.cur.saturating_add(n).min(line_e);
                 let t: String = b.get(b.cur, e).chars().map(|c| if c.is_uppercase() { c.to_lowercase().collect::<String>() } else { c.to_uppercase().collect() }).collect();
                 if b.cur < e { b.delete(b.cur, e); b.insert(b.cur, &t); }
                 b.cur = e.min(line_e);
@@ -625,7 +630,7 @@ impl Vim {
                     self.reg = (old, vlw);
                     return;
                 }
-                let t: String = text.repeat(n);
+                let t: String = text.repeat(n.min(10_000));
                 if lw {
                     let at = if c == "p" { (line_e + 1).min(b.len()) } else { line_s };
                     let t = if c == "p" && line_e == b.len() { format!("\n{}", t.trim_end_matches('\n')) } else { t };
@@ -634,12 +639,13 @@ impl Vim {
                 } else {
                     let at = if c == "p" && b.cur < line_e { b.cur + 1 } else { b.cur };
                     b.insert(at, &t);
-                    b.cur = at + t.chars().count() - 1;
+                    b.cur = (at + t.chars().count()).saturating_sub(1);
                 }
             }
             "u" => out.push(Out::Undo(n)),
             "^r" => out.push(Out::Redo(n)),
             "." => {
+                if self.replaying { return; }
                 let keys = self.last_change.clone();
                 if keys.is_empty() { return; }
                 self.replaying = true;
@@ -665,7 +671,7 @@ impl Vim {
             "zz" | "zt" | "zb" => out.push(Out::Scroll(c.chars().nth(1).unwrap_or('z'))),
             "ZZ" => out.push(Out::Cmd("x".into())),
             "ZQ" => out.push(Out::Cmd("q!".into())),
-            "gcc" => { let l = b.line_of(b.cur); toggle_comment(b, l, (l + n - 1).min(b.lines() - 1)); b.cur = b.first_non_blank(b.line_pos(l)); }
+            "gcc" => { let l = b.line_of(b.cur); toggle_comment(b, l, l.saturating_add(n).saturating_sub(1).min(b.lines() - 1)); b.cur = b.first_non_blank(b.line_pos(l)); }
             "gc_v" => self.op_visual(b, "gc", out),
             "a-j" | "a-k" => {
                 // Alt+j / Alt+k : déplacer la ligne (ou les lignes sélectionnées), comme LazyVim
@@ -677,6 +683,7 @@ impl Vim {
                 let (al, cl) = (b.line_of(b.anchor), b.line_of(b.cur));
                 let s = b.line_pos(l1);
                 let e = b.line_end(b.line_pos(l2));
+                if down && e >= b.len() { return; }
                 let block = b.get(s, e);
                 if down {
                     let ne = b.line_end(e + 1);
@@ -690,9 +697,9 @@ impl Vim {
                     b.insert(ps, &format!("{block}\n{prev}"));
                 }
                 let d: isize = if down { 1 } else { -1 };
-                let put = |b: &Buf, l: usize, c: usize| { let p = b.line_pos(l); (p + c).min(b.line_end(p)) };
-                b.cur = put(b, (cl as isize + d) as usize, col);
-                b.anchor = put(b, (al as isize + d) as usize, acol);
+                let put = |b: &Buf, l: usize, c: usize| { let p = b.line_pos(l); p.saturating_add(c).min(b.line_end(p)) };
+                b.cur = put(b, cl.saturating_add_signed(d), col);
+                b.anchor = put(b, al.saturating_add_signed(d), acol);
             }
             ">_v" | "<_v" => {
                 let (s, e, _) = self.visual_range(b);
@@ -708,9 +715,9 @@ impl Vim {
                 let half = (b.page / 2).max(1);
                 let l = b.line_of(b.cur);
                 let col = self.want_col.unwrap_or(b.col(b.cur));
-                let nl = if c == "^d" { (l + half).min(b.lines() - 1) } else { l.saturating_sub(half) };
+                let nl = if c == "^d" { l.saturating_add(half).min(b.lines() - 1) } else { l.saturating_sub(half) };
                 let p = b.line_pos(nl);
-                b.cur = (p + col).min(b.line_end(p));
+                b.cur = p.saturating_add(col).min(b.line_end(p));
                 out.push(Out::Scroll('z'));
             }
             o if o.starts_with("obj") => {
@@ -741,17 +748,17 @@ impl Vim {
             M::Left => (cur.saturating_sub(n).max(ls), Kind::Excl),
             M::Right => {
                 let lim = if op.is_some() || self.mode != Mode::Normal { le } else { le.saturating_sub(1).max(ls) };
-                ((cur + n).min(lim), Kind::Excl)
+                (cur.saturating_add(n).min(lim), Kind::Excl)
             }
             M::Up | M::Down => {
                 let l = b.line_of(cur);
-                let nl = if *m == M::Down { l + n } else { l.checked_sub(n)? };
+                let nl = if *m == M::Down { l.saturating_add(n) } else { l.checked_sub(n)? };
                 if nl >= b.lines() { if op.is_some() { return None; } return Some((cur, Kind::Line)); }
-                let col = *self.want_col.get_or_insert(cur - ls);
+                let col = *self.want_col.get_or_insert(cur.saturating_sub(ls));
                 let p = b.line_pos(nl);
                 let e = b.line_end(p);
                 let maxc = if self.mode == Mode::Normal && e > p { e - 1 } else { e };
-                ((p + col).min(maxc), Kind::Line)
+                (p.saturating_add(col).min(maxc), Kind::Line)
             }
             M::Word(big) => {
                 let mut p = cur;
@@ -788,10 +795,13 @@ impl Vim {
                 (p, Kind::Incl)
             }
             M::BackEnd(big) => {
+                if b.len() == 0 { return Some((0, Kind::Incl)); }
                 let mut p = cur;
                 for _ in 0..n {
                     if p == 0 { break; }
-                    let c0 = cls(b.t[p], *big);
+                    let p0 = p.min(b.len() - 1);
+                    let c0 = cls(b.t[p0], *big);
+                    p = p0;
                     while p > 0 && cls(b.t[p], *big) == c0 && c0 != 0 { p -= 1; }
                     while p > 0 && cls(b.t[p], *big) == 0 { p -= 1; }
                 }
@@ -800,7 +810,7 @@ impl Vim {
             M::LineStart => (ls, Kind::Excl),
             M::FirstNonBlank => (b.first_non_blank(cur), Kind::Excl),
             M::LineEnd => {
-                let l = b.line_of(cur) + n - 1;
+                let l = b.line_of(cur).saturating_add(n).saturating_sub(1);
                 let p = b.line_pos(l.min(b.lines() - 1));
                 let e = b.line_end(p);
                 self.want_col = Some(usize::MAX);
@@ -858,7 +868,7 @@ impl Vim {
                 if *lw { (b.first_non_blank(p), Kind::Line) } else { (p, Kind::Excl) }
             }
             M::CurLine => {
-                let l = (b.line_of(cur) + n - 1).min(b.lines() - 1);
+                let l = b.line_of(cur).saturating_add(n).saturating_sub(1).min(b.lines() - 1);
                 (b.first_non_blank(b.line_pos(l)), Kind::Line)
             }
         };
@@ -878,7 +888,11 @@ fn parse(keys: &[K], visual: bool) -> P {
     let mut count = 0usize;
     let mut has_count = false;
     while let Some(c) = ch(i) {
-        if c.is_ascii_digit() && (c != '0' || has_count) { count = count * 10 + c.to_digit(10).unwrap_or(0) as usize; has_count = true; i += 1; } else { break; }
+        if c.is_ascii_digit() && (c != '0' || has_count) {
+            count = count.saturating_mul(10).saturating_add(c.to_digit(10).unwrap_or(0) as usize).min(10_000);
+            has_count = true;
+            i += 1;
+        } else { break; }
     }
     let n = if has_count { count.max(1) } else { 1 };
     let Some(k) = keys.get(i) else { return P::More };
@@ -941,8 +955,14 @@ fn parse(keys: &[K], visual: bool) -> P {
         let mut j2 = j;
         let mut n2 = 0usize;
         let mut has2 = false;
-        while let Some(d) = ch(j2) { if d.is_ascii_digit() && (d != '0' || has2) { n2 = n2 * 10 + d.to_digit(10).unwrap_or(0) as usize; has2 = true; j2 += 1; } else { break; } }
-        let total = n * if has2 { n2.max(1) } else { 1 };
+        while let Some(d) = ch(j2) {
+            if d.is_ascii_digit() && (d != '0' || has2) {
+                n2 = n2.saturating_mul(10).saturating_add(d.to_digit(10).unwrap_or(0) as usize).min(10_000);
+                has2 = true;
+                j2 += 1;
+            } else { break; }
+        }
+        let total = n.saturating_mul(if has2 { n2.max(1) } else { 1 }).min(10_000);
         let Some(t) = ch(j2) else { return if keys.get(j2).is_none() { P::More } else { P::Bad } };
         // doublé : dd, cc, yy, >>, <<, gcc, guu…
         let last = op.chars().last().unwrap_or(' ');
@@ -998,7 +1018,7 @@ fn find_char(b: &Buf, cur: usize, kind: char, ch: char, n: usize, repeat: bool) 
     for k in 0..n {
         match kind {
             'f' | 't' => {
-                let start = if kind == 't' && (repeat || k > 0) { p + 2 } else { p + 1 };
+                let start = if kind == 't' && (repeat || k > 0) { p.saturating_add(2) } else { p.saturating_add(1) };
                 let q = (start..le).find(|&x| b.t[x] == ch)?;
                 p = if kind == 't' { q - 1 } else { q };
             }
@@ -1091,6 +1111,7 @@ fn text_object(b: &Buf, inner: bool, c: char, n: usize) -> Option<(usize, usize,
             Some((s, e, false))
         }
         '(' | ')' | 'b' | '{' | '}' | 'B' | '[' | ']' | '<' | '>' => {
+            if b.len() == 0 { return None; }
             let (o, cl) = match c { '(' | ')' | 'b' => ('(', ')'), '{' | '}' | 'B' => ('{', '}'), '[' | ']' => ('[', ']'), _ => ('<', '>') };
             // ouvrante qui contient le curseur
             let mut depth = 0i32;
@@ -1156,20 +1177,25 @@ fn toggle_comment(b: &mut Buf, l1: usize, l2: usize) {
     let lines: Vec<(usize, usize)> = (l1..=l2).map(|l| { let p = b.line_pos(l); (p, b.line_end(p)) }).collect();
     let texts: Vec<String> = lines.iter().map(|(s, e)| b.get(*s, *e)).collect();
     let all = texts.iter().filter(|t| !t.trim().is_empty()).all(|t| t.trim_start().starts_with(mark.as_str()));
-    let min_ind = texts.iter().filter(|t| !t.trim().is_empty()).map(|t| t.len() - t.trim_start().len()).min().unwrap_or(0);
+    // indentation en octets d'espaces/tabulations ASCII uniquement : ne peut pas tomber au milieu
+    // d'un caractère Unicode (NBSP, espace cadratin…)
+    let min_ind = texts.iter().filter(|t| !t.trim().is_empty())
+        .map(|t| t.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+        .min().unwrap_or(0);
     for (k, (s, e)) in lines.iter().enumerate().rev() {
         let t = &texts[k];
         if t.trim().is_empty() { continue; }
         let new = if all {
-            let ind = t.len() - t.trim_start().len();
-            let rest = &t[ind + mark.len()..];
+            let ind = t.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            let base = t.get(ind..).unwrap_or("");
+            let rest = base.strip_prefix(mark.as_str()).unwrap_or(base);
             let rest = rest.strip_prefix(' ').unwrap_or(rest);
             let rest = if close.is_empty() { rest.to_string() } else { rest.trim_end().strip_suffix(close.as_str()).unwrap_or(rest).trim_end().to_string() };
             format!("{}{}", &t[..ind], rest)
         } else if close.is_empty() {
-            format!("{}{} {}", &t[..min_ind], mark, &t[min_ind..])
+            format!("{}{} {}", &t[..min_ind], mark, t.get(min_ind..).unwrap_or(""))
         } else {
-            format!("{}{} {} {}", &t[..min_ind], mark, &t[min_ind..], close)
+            format!("{}{} {} {}", &t[..min_ind], mark, t.get(min_ind..).unwrap_or(""), close)
         };
         if new != *t { b.delete(*s, *e); b.insert(*s, &new); }
     }
@@ -1296,5 +1322,24 @@ mod tests {
     fn alt_move_lines() {
         assert_eq!(run("a\nb\nc", 0, "<a-j>").0, "b\na\nc");
         assert_eq!(run("a\nb\nc", 4, "<a-k>").0, "a\nc\nb");
+    }
+
+    #[test]
+    fn no_panic_on_edge_cases() {
+        // « ge » avec le curseur après le dernier caractère (fin du tampon)
+        assert_eq!(run("abc\n", 4, "ge").1, 2);
+        // objet de texte sur un tampon vide
+        let (t, c, _) = run("", 0, "ci(");
+        assert_eq!((t.as_str(), c), ("", 0));
+        // « $ » puis « j » : want_col == usize::MAX ne doit pas déborder
+        assert_eq!(run("ab\ncd\nef", 0, "$j").1, 4);
+        // commentaire avec une indentation Unicode (espace cadratin) sur une autre ligne
+        assert_eq!(run(" a\n\u{2003}b", 0, "gcj").0, "#  a\n# \u{2003}b");
+    }
+
+    #[test]
+    fn ex_substitute_long_name() {
+        assert_eq!(run("a x a", 0, ":substitute/a/b/<cr>").0, "b x a");
+        assert_eq!(run("a x a", 0, ":s/a/b/g<cr>").0, "b x b");
     }
 }

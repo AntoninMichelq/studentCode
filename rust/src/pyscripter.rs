@@ -82,7 +82,7 @@ impl Session {
             let mut w = match stream.try_clone() { Ok(w) => w, Err(_) => return };
             let init = json!({"breaks": breaks.iter().map(|(f, l)| json!([f, l])).collect::<Vec<_>>()});
             let _ = w.write_all(format!("{init}\n").as_bytes());
-            *writer.lock().unwrap() = Some(w);
+            *writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
             let _ = tx.send(DbgEvent::Connected);
             ctx.request_repaint();
             for line in BufReader::new(stream).lines() {
@@ -114,7 +114,7 @@ impl Session {
     }
 
     pub fn send(&mut self, v: Value) {
-        if let Some(s) = self.stream.lock().unwrap().as_mut() {
+        if let Some(s) = self.stream.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let _ = s.write_all(format!("{v}\n").as_bytes());
         }
     }

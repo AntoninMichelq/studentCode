@@ -138,9 +138,11 @@ impl App {
         if let Some(i) = close { self.disconnect(i); return; }
         let new_panel = self.ssh_new || self.sessions.is_empty();
         let i = self.ssh_sel;
-        let connected = !new_panel && self.sessions[i].connected;
+        if !new_panel && i >= self.sessions.len() { return; }
+        let connected = !new_panel && self.sessions.get(i).map(|s| s.connected).unwrap_or(false);
         // ---- liste déroulante (modifiable dans « Nouvelle »), prise, « … »
         let mut go = false;
+        let mut connect_lab: Option<Lab> = None;
         let mut act_disconnect = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -187,7 +189,7 @@ impl App {
                         if new_panel {
                             self.quick = lab_display(&lab);
                         } else {
-                            self.connect_lab(lab, None);
+                            connect_lab = Some(lab);
                         }
                         ui.close();
                     }
@@ -201,6 +203,7 @@ impl App {
             egui::Popup::menu(&more).show(|ui| self.ssh_more_menu(ui, if new_panel { current_lab.clone() } else { Some(self.sessions[i].conn.lab.clone()) }, if new_panel { None } else { Some(i) }));
         });
         if go { self.quick_connect(); return; }
+        if let Some(lab) = connect_lab { self.connect_lab(lab, None); return; }
         if act_disconnect { self.disconnect(i); return; }
         // ---- chemin distant : dossier parent, chemin, actualiser
         let mut go_to: Option<String> = None;
@@ -312,7 +315,7 @@ impl App {
                 ui.close();
             }
         });
-        ui.add_enabled_ui(session.map(|i| self.sessions[i].connected).unwrap_or(false), |ui| {
+        ui.add_enabled_ui(session.and_then(|i| self.sessions.get(i)).map(|s| s.connected).unwrap_or(false), |ui| {
             if icons::menu_item(ui, Icon::Terminal, p.green, "Nouveau terminal SSH (dans SCode)").clicked() {
                 if let Some(i) = session { self.new_ssh_terminal(i, None); }
                 ui.close();
@@ -366,8 +369,10 @@ impl App {
     }
 
     fn remote_tree(&mut self, ui: &mut egui::Ui, i: usize, dir: &str, depth: usize) {
+        if depth >= 32 { return; }
+        if i >= self.sessions.len() { return; }
         let p = self.p;
-        let entries = match self.sessions[i].listing.get(dir) {
+        let entries = match self.sessions.get(i).and_then(|s| s.listing.get(dir)) {
             Some(v) => v.clone(),
             None => {
                 ui.label(RichText::new("…").color(p.comment));
@@ -377,11 +382,11 @@ impl App {
         for e in entries {
             if e.name.starts_with('.') && !self.ssh_hidden { continue; }
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click_and_drag());
-            let selected = self.sessions[i].selected.as_deref() == Some(e.path.as_str());
+            let selected = self.sessions.get(i).and_then(|s| s.selected.as_deref()) == Some(e.path.as_str());
             if selected { ui.painter().rect_filled(rect, 0.0, p.bg_hl); }
             let x = rect.min.x + depth as f32 * 14.0;
             let cy = rect.center().y;
-            let open = self.sessions[i].expanded.contains(&e.path);
+            let open = self.sessions.get(i).map(|s| s.expanded.contains(&e.path)).unwrap_or(false);
             if e.dir {
                 crate::explorer::branch_arrow(ui.painter(), egui::pos2(x + 11.0, cy), open, p.comment);
                 icons::paint(ui.painter(), Icon::Folder, egui::pos2(x + 31.0, cy), 16.0, p.blue);
@@ -390,24 +395,28 @@ impl App {
             }
             ui.painter().text(egui::pos2(x + 46.0, cy), Align2::LEFT_CENTER, &e.name, FontId::proportional(13.3), p.fg);
             if resp.clicked() || (resp.drag_stopped() && resp.contains_pointer()) {
-                self.sessions[i].selected = Some(e.path.clone());
+                if let Some(s) = self.sessions.get_mut(i) { s.selected = Some(e.path.clone()); }
                 if e.dir {
-                    let s = &mut self.sessions[i];
-                    if !s.expanded.remove(&e.path) {
-                        s.expanded.insert(e.path.clone());
-                        s.conn.send(Req::List(e.path.clone()));
+                    if let Some(s) = self.sessions.get_mut(i) {
+                        if !s.expanded.remove(&e.path) {
+                            s.expanded.insert(e.path.clone());
+                            s.conn.send(Req::List(e.path.clone()));
+                        }
                     }
                 } else {
                     self.open_remote(i, &e.path);
                 }
             }
             // glisser un fichier sur un dossier distant : le déplacer
-            if resp.drag_started() { self.sessions[i].selected = Some(e.path.clone()); ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rdrag"), e.path.clone())); }
+            if resp.drag_started() {
+                if let Some(s) = self.sessions.get_mut(i) { s.selected = Some(e.path.clone()); }
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rdrag"), e.path.clone()));
+            }
             if e.dir && resp.contains_pointer() && ui.input(|i| i.pointer.any_released()) {
                 if let Some(src) = ui.ctx().data_mut(|d| d.remove_temp::<String>(egui::Id::new("rdrag"))) {
                     if src != e.path && !e.path.starts_with(&format!("{src}/")) {
                         let name = src.rsplit('/').next().unwrap_or(&src).to_string();
-                        self.sessions[i].conn.send(Req::Rename(src, format!("{}/{name}", e.path)));
+                        if let Some(s) = self.sessions.get(i) { s.conn.send(Req::Rename(src, format!("{}/{name}", e.path))); }
                     }
                 }
             }
@@ -428,7 +437,7 @@ impl App {
                 }
                 if ui.button("Télécharger dans le dossier ouvert").clicked() {
                     let name = path.rsplit('/').next().unwrap_or("fichier").to_string();
-                    self.sessions[i].conn.send(Req::Download(path.clone(), self.root.join(name)));
+                    if let Some(s) = self.sessions.get(i) { s.conn.send(Req::Download(path.clone(), self.root.join(name))); }
                     self.explorer.refresh();
                     ui.close();
                 }
@@ -441,7 +450,7 @@ impl App {
                     self.show_bottom = true;
                     let n = match self.bottom { Bottom::Ssh(k, n) if k == i => n, _ => 0 };
                     self.bottom = Bottom::Ssh(i, n);
-                    if let Some(t) = self.sessions[i].terms.get_mut(n) {
+                    if let Some(t) = self.sessions.get_mut(i).and_then(|s| s.terms.get_mut(n)) {
                         t.write(format!("\x15cd '{}'\r", d.replace('\'', "'\\''")).as_bytes());
                     }
                     ui.close();
@@ -463,12 +472,12 @@ impl App {
     }
 
     fn open_remote(&mut self, i: usize, path: &str) {
-        let key = self.sessions[i].conn.lab.key();
+        let Some(key) = self.sessions.get(i).map(|s| s.conn.lab.key()) else { return };
         if let Some(k) = self.tabs.iter().position(|t| t.doc().and_then(|d| d.remote.as_ref()).map(|(kk, pp, _)| *kk == key && pp == path).unwrap_or(false)) {
             self.activate(k);
             return;
         }
-        self.sessions[i].conn.send(Req::Read(path.to_string()));
+        if let Some(s) = self.sessions.get(i) { s.conn.send(Req::Read(path.to_string())); }
     }
 
     // ------------------------------------------------------------------ VPN
@@ -605,7 +614,7 @@ impl App {
                 if ui.button(RichText::new("Supprimer").color(p.red)).clicked() { remove = Some(k); ui.close(); }
             });
         }
-        if let Some(k) = remove { self.bookmarks.remove(k); self.save_session(); }
+        if let Some(k) = remove { if k < self.bookmarks.len() { self.bookmarks.remove(k); self.save_session(); } }
         ui.separator();
         if ui.button("Ajouter un site…").clicked() { self.dialog = Some(Dialog::Bookmark(String::new(), "https://".into())); ui.close(); }
         ui.label(RichText::new("Clic droit sur un site : modifier, supprimer").color(p.comment).size(11.5));
@@ -695,7 +704,7 @@ impl App {
             }
         });
         // ---- journal de pip
-        let (lr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui.available_height().min(log_h)), Sense::hover());
+        let (lr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui.available_height().min(log_h).max(0.0)), Sense::hover());
         ui.painter().rect_filled(lr, 0.0, p.bg);
         let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(lr.shrink(4.0)));
         egui::ScrollArea::vertical().id_salt("piplog").stick_to_bottom(true).auto_shrink(false).show(&mut lu, |ui| {
