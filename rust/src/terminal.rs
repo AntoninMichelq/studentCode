@@ -25,6 +25,9 @@ pub struct Terminal {
     parser: Arc<Mutex<vt100::Parser>>,
     /// partagé avec le fil de lecture, qui répond lui-même aux questions du terminal
     writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
+    killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    /// défilement à la molette pas encore appliqué (fractions de ligne)
+    scroll: f32,
     master: Option<Box<dyn MasterPty + Send>>,
     ssh: Option<std::sync::mpsc::Sender<SshMsg>>,
     alive: Arc<Mutex<bool>>,
@@ -94,6 +97,24 @@ pub fn probe() -> Result<(), String> {
     Err(format!("le shell ne répond pas (écran : {:?})", txt.chars().take(200).collect::<String>()))
 }
 
+/// Touches de fonction, et flèches & co avec Ctrl / Alt / Maj (codes de xterm).
+fn special_key(key: Key, shift: bool, alt: bool, ctrl: bool) -> Option<Vec<u8>> {
+    let m = 1 + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
+    let letter = |c: char| if m == 1 { None } else { Some(format!("\x1b[1;{m}{c}")) };
+    let tilde = |n: u8| if m == 1 { None } else { Some(format!("\x1b[{n};{m}~")) };
+    let f = |n: u8| Some(if m == 1 { format!("\x1b[{n}~") } else { format!("\x1b[{n};{m}~") });
+    let f1 = |c: char| Some(if m == 1 { format!("\x1bO{c}") } else { format!("\x1b[1;{m}{c}") });
+    match key {
+        Key::ArrowUp => letter('A'), Key::ArrowDown => letter('B'), Key::ArrowRight => letter('C'), Key::ArrowLeft => letter('D'),
+        Key::Home => letter('H'), Key::End => letter('F'),
+        Key::Insert => tilde(2), Key::Delete => tilde(3), Key::PageUp => tilde(5), Key::PageDown => tilde(6),
+        Key::F1 => f1('P'), Key::F2 => f1('Q'), Key::F3 => f1('R'), Key::F4 => f1('S'),
+        Key::F5 => f(15), Key::F6 => f(17), Key::F7 => f(18), Key::F8 => f(19),
+        Key::F9 => f(20), Key::F10 => f(21), Key::F11 => f(23), Key::F12 => f(24),
+        _ => None,
+    }.map(String::into_bytes)
+}
+
 fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v.max(1)).unwrap()
 }
@@ -103,6 +124,8 @@ impl Terminal {
         Terminal {
             parser: Arc::new(Mutex::new(vt100::Parser::new(nz(24), nz(80), crate::settings::globals().scrollback))),
             writer: None,
+            killer: None,
+            scroll: 0.0,
             master: None,
             ssh: None,
             alive: Arc::new(Mutex::new(false)),
@@ -138,7 +161,7 @@ impl Terminal {
         let (lab, pw) = (lab.clone(), pw.clone());
         let (tx, rx) = std::sync::mpsc::channel::<SshMsg>();
         self.ssh = Some(tx);
-        *self.parser.lock().unwrap() = vt100::Parser::new(nz(self.size.0), nz(self.size.1), crate::settings::globals().scrollback);
+        self.fresh_screen();
         self.parser.lock().unwrap().process(format!("Connexion à {}…\r\n", lab.label()).as_bytes());
         *self.alive.lock().unwrap() = true;
         let (parser, alive, err, ctx) = (self.parser.clone(), self.alive.clone(), self.error.clone(), ctx.clone());
@@ -166,33 +189,44 @@ impl Terminal {
             }
             s.set_blocking(false);
             let mut buf = [0u8; 16384];
+            let mut todo: Vec<u8> = Vec::new(); // frappe ou collage pas encore envoyé
+            let mut seen = std::time::Instant::now();
             loop {
                 let mut idle = true;
                 match ch.read(&mut buf) {
                     Ok(n) if n > 0 => { idle = false; parser.lock().unwrap().process(&buf[..n]); ctx.request_repaint(); }
+                    Err(e) if crate::ssh::lost(&e) => break,
                     _ => {}
                 }
                 while let Ok(m) = rx.try_recv() {
                     idle = false;
                     match m {
-                        SshMsg::Data(d) => {
-                            let mut off = 0;
-                            let mut tries = 0;
-                            while off < d.len() && tries < 400 {
-                                match ch.write(&d[off..]) { Ok(n) => off += n, Err(_) => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(5)); } }
-                            }
-                        }
+                        SshMsg::Data(d) => todo.extend(d),
                         SshMsg::Resize(r, c) => { let _ = ch.request_pty_size(c as u32, r as u32, None, None); }
                         SshMsg::Close => { let _ = ch.close(); *alive.lock().unwrap() = false; ctx.request_repaint(); return; }
                     }
                 }
+                // un peu à la fois, en continuant de lire : un gros collage ne bloque pas et n'est pas coupé
+                if !todo.is_empty() {
+                    if let Ok(n) = ch.write(&todo) { if n > 0 { idle = false; todo.drain(..n); } }
+                }
+                if seen.elapsed().as_secs() >= 20 { seen = std::time::Instant::now(); let _ = s.keepalive_send(); }
                 if ch.eof() { break; }
                 if idle { std::thread::sleep(std::time::Duration::from_millis(12)); }
             }
-            parser.lock().unwrap().process(b"\r\n[session SSH terminee]\r\n");
+            parser.lock().unwrap().process("\r\n[session SSH terminée — Entrée pour se reconnecter]\r\n".as_bytes());
             *alive.lock().unwrap() = false;
             ctx.request_repaint();
         });
+    }
+
+    /// Écran et état neufs : le fil d'un shell précédent garde les siens et ne peut plus écrire ici.
+    fn fresh_screen(&mut self) {
+        self.parser = Arc::new(Mutex::new(vt100::Parser::new(nz(self.size.0), nz(self.size.1), crate::settings::globals().scrollback)));
+        self.alive = Arc::new(Mutex::new(false));
+        self.error = Arc::new(Mutex::new(None));
+        self.sel = None;
+        self.scroll = 0.0;
     }
 
     pub fn running(&self) -> bool {
@@ -213,8 +247,8 @@ impl Terminal {
             c
         } else if let Some(sh) = Some(crate::settings::globals().shell).filter(|s| !s.is_empty()) {
             // shell choisi dans les Paramètres (avec ses arguments éventuels)
-            let mut it = sh.split_whitespace();
-            let mut c = CommandBuilder::new(it.next().unwrap_or("sh"));
+            let mut it = crate::runner::command_words(&sh).into_iter();
+            let mut c = CommandBuilder::new(it.next().unwrap_or("sh".into()));
             for a in it { c.arg(a); }
             c
         } else if cfg!(windows) {
@@ -235,12 +269,13 @@ impl Terminal {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+        self.killer = Some(child.clone_killer());
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
         self.writer = Some(writer.clone());
         self.master = Some(pair.master);
-        *self.parser.lock().unwrap() = vt100::Parser::new(nz(self.size.0), nz(self.size.1), crate::settings::globals().scrollback);
+        self.fresh_screen();
         *self.alive.lock().unwrap() = true;
         let parser = self.parser.clone();
         let alive = self.alive.clone();
@@ -307,9 +342,18 @@ impl Terminal {
         if let Some(t) = self.ssh.take() {
             let _ = t.send(SshMsg::Close);
         }
+        // le fil de lecture garde le terminal ouvert : sans ça, l'ancien shell continuerait de tourner
+        if let Some(mut k) = self.killer.take() { if self.running() { let _ = k.kill(); } }
         self.writer = None;
         self.master = None;
         self.started = false;
+    }
+
+    /// Fait défiler l'historique (positif : vers le haut).
+    fn scroll_by(&mut self, lines: i64) {
+        let mut prs = self.parser.lock().unwrap();
+        let n = (prs.screen().scrollback() as i64 + lines).max(0) as usize;
+        prs.screen_mut().set_scrollback(n);
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
@@ -377,18 +421,17 @@ impl Terminal {
         // défilement de l'historique
         if resp.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            if dy.abs() > 0.5 {
-                let mut prs = self.parser.lock().unwrap();
-                let cur = prs.screen().scrollback() as i64;
-                let lines = (dy / ch).round() as i64;
-                let n = (cur + lines).max(0) as usize;
-                prs.screen_mut().set_scrollback(n);
-            }
+            // la molette arrive en petits morceaux : les fractions de ligne s'additionnent
+            self.scroll += dy / ch;
+            let lines = self.scroll.trunc();
+            self.scroll -= lines;
+            if lines != 0.0 { self.scroll_by(lines as i64); }
         }
         if focused {
-            if !self.running() && self.writer.is_none() && self.ssh.is_none() {
+            if !self.running() {
                 if ui.input(|i| i.key_pressed(Key::Enter)) {
-                    self.started = false;
+                    self.kill();
+                    ui.ctx().request_repaint();
                 }
             } else {
                 self.handle_input(ui);
@@ -470,8 +513,8 @@ impl Terminal {
         if !self.running() && (self.writer.is_some() || self.ssh.is_some()) {
             self.writer = None;
             self.master = None;
-            self.ssh = None;
-            self.parser.lock().unwrap().process("\r\n[terminé — Entrée pour relancer]\r\n".as_bytes());
+            // une session SSH a déjà affiché son message de fin
+            if self.ssh.take().is_none() { self.parser.lock().unwrap().process("\r\n[terminé — Entrée pour relancer]\r\n".as_bytes()); }
         }
     }
 
@@ -523,8 +566,14 @@ impl Terminal {
                 egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.ctrl && modifiers.shift => {
                     if let Some(t) = crate::clip::get() { self.paste(&t); }
                 }
+                // Maj+Page préc. / suiv. : historique, comme dans les terminaux Linux
+                egui::Event::Key { key: k @ (Key::PageUp | Key::PageDown), pressed: true, modifiers, .. } if modifiers.shift && !modifiers.ctrl => {
+                    let page = self.size.0.max(3) as i64 - 2;
+                    self.scroll_by(if k == Key::PageUp { page } else { -page });
+                }
                 egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                    let seq: Option<Vec<u8>> = if modifiers.ctrl && !modifiers.shift {
+                    let special = special_key(key, modifiers.shift, modifiers.alt, modifiers.ctrl);
+                    let seq: Option<Vec<u8>> = if special.is_some() { special } else if modifiers.ctrl && !modifiers.shift {
                         let name = key.name();
                         if name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic() {
                             Some(vec![name.as_bytes()[0].to_ascii_lowercase() - b'a' + 1])

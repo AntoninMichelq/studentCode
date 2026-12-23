@@ -22,7 +22,11 @@ fn store(m: &BTreeMap<String, String>) {
     }
     let Ok(plain) = serde_json::to_vec(m) else { return };
     let Some(data) = protect(&plain) else { return };
-    let _ = std::fs::write(&f, data);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); } // privé dès sa création
+    if let Ok(mut h) = o.open(&f) { use std::io::Write; let _ = h.write_all(&data); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

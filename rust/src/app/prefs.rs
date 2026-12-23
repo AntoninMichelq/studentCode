@@ -231,8 +231,8 @@ impl App {
             }
         });
         if !c.python.trim().is_empty() {
-            let first = c.python.split_whitespace().next().unwrap_or("");
-            if !std::path::Path::new(first).is_file() && crate::runner::which(first).is_none() {
+            let first = crate::runner::command_words(&c.python).into_iter().next().unwrap_or_default();
+            if !crate::runner::command_exists(&first) {
                 ui.label(RichText::new("Introuvable : l'interpréteur automatique sera utilisé.").color(p.red).small());
             }
         }

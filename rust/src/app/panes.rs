@@ -190,6 +190,7 @@ impl App {
                     let mut ev = d.ui(&mut body_ui, &p, &font, line_of(&dbg), line_of(&err), bp_ok, &eopts);
                     vim_out = (std::mem::take(&mut ev.vim), std::mem::take(&mut ev.leader_keys));
                     if ev.changed { self.error_line = None; self.last_edit = Some(std::time::Instant::now()); }
+                    if ev.breakpoints_moved { self.save_session(); }
                     if let Some(line) = ev.breakpoint { self.sync_breakpoint(i, line); }
                     if find_open {
                         self.find_info = if ev.not_found { "aucun résultat".into() } else if ev.matches > 0 { format!("{} résultat(s)", ev.matches) } else { String::new() };

@@ -182,7 +182,7 @@ pub fn push_button(ui: &mut egui::Ui, pal: &crate::theme::Palette, icon: Option<
     let font = if primary { egui::FontId::new(13.3, egui::FontFamily::Name("bold".into())) } else { egui::FontId::proportional(13.3) };
     let col = if !enabled { pal.comment } else if primary { pal.bg_dark } else { pal.fg };
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), col)).size().x;
-    let iw = if icon.is_some() { 18.0 + 8.0 } else { 0.0 };
+    let iw = if icon.is_none() { 0.0 } else if text.is_empty() { 18.0 } else { 18.0 + 8.0 };
     let x0 = r.center().x - (tw + iw) / 2.0;
     if let Some((ic, c)) = icon { paint(ui.painter(), ic, pos2(x0 + 9.0, r.center().y), 18.0, if enabled { c } else { pal.comment }); }
     ui.painter().text(pos2(x0 + iw, r.center().y), egui::Align2::LEFT_CENTER, text, font, col);

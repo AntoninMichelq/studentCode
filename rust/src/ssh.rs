@@ -7,7 +7,7 @@ use ssh2::Session;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 pub const CLEANUP: &str = include_str!("cleanup.sh");
@@ -64,23 +64,30 @@ pub fn external_terminal(lab: &Lab) {
     }
 }
 
-/// « ubuntu@10.11.0.2 », « Serveur = ubuntu@10.11.0.2 », « 10.11.0.2:2222 »
+/// « ubuntu@10.11.0.2 », « Serveur = ubuntu@10.11.0.2 », « 10.11.0.2:2222 », « ssh -p 2222 ubuntu@10.11.0.2 »
 pub fn quick_parse(text: &str) -> Option<Lab> {
     let (name, rest) = match text.split_once('=') {
         Some((n, r)) => (n.trim().to_string(), r.trim()),
         None => (String::new(), text.trim()),
     };
-    let rest = rest.trim_start_matches("ssh ").trim();
-    if rest.is_empty() || rest.contains(' ') {
-        return None;
+    let mut words = rest.split_whitespace().peekable();
+    if words.peek() == Some(&"ssh") { words.next(); }
+    let (mut target, mut opt_port) = (None, None);
+    while let Some(w) = words.next() {
+        if let Some(p) = w.strip_prefix("-p") {
+            opt_port = Some(if p.is_empty() { words.next()? } else { p }.parse::<u16>().ok()?);
+        } else if w.starts_with('-') || target.replace(w).is_some() {
+            return None;
+        }
     }
+    let rest = target?;
     let (user, hostport) = match rest.split_once('@') {
         Some((u, h)) => (u.to_string(), h),
         None => ("ubuntu".to_string(), rest),
     };
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
-        _ => (hostport.to_string(), 22),
+        _ => (hostport.to_string(), opt_port.unwrap_or(22)),
     };
     if host.is_empty() || user.is_empty() {
         return None;
@@ -103,11 +110,24 @@ pub fn save_labs(labs: &[Lab]) {
     }
 }
 
+/// L'adresse est-elle celle de cet ordinateur ? (« localhost », ou une de ses propres adresses)
+fn is_this_machine(host: &str) -> bool {
+    (host, 0).to_socket_addrs().map(|mut a| a.any(|a| {
+        // on ne peut ouvrir un port que sur une adresse à soi
+        a.ip().is_loopback() || a.ip().is_unspecified() || std::net::UdpSocket::bind((a.ip(), 0)).is_ok()
+    })).unwrap_or(false)
+}
+
 /// Ouvre une session authentifiée.
 pub fn connect(lab: &Lab, password: &str) -> Result<Session, String> {
-    let addr = (lab.host.as_str(), lab.port).to_socket_addrs().map_err(|e| format!("adresse invalide : {e}"))?
-        .next().ok_or("adresse introuvable")?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(8)).map_err(|e| {
+    // toutes les adresses du nom sont essayées (« localhost » : IPv6 puis IPv4)
+    let addrs: Vec<_> = (lab.host.as_str(), lab.port).to_socket_addrs().map_err(|e| format!("adresse invalide : {e}"))?.collect();
+    let mut tcp = Err(std::io::Error::other("adresse introuvable"));
+    for a in &addrs {
+        tcp = TcpStream::connect_timeout(a, Duration::from_secs(8));
+        if tcp.is_ok() { break; }
+    }
+    let tcp = tcp.map_err(|e| {
         match e.kind() {
             std::io::ErrorKind::ConnectionRefused => "connexion refusée (SSH n'écoute pas sur cette machine)".to_string(),
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "la machine ne répond pas".to_string(),
@@ -119,10 +139,13 @@ pub fn connect(lab: &Lab, password: &str) -> Result<Session, String> {
     s.set_tcp_stream(tcp);
     s.set_timeout(20_000);
     s.handshake().map_err(|e| format!("échec de la poignée de main SSH : {}", e.message()))?;
-    s.set_keepalive(true, 30);
     let methods = s.auth_methods(&lab.user).unwrap_or("password").to_string();
     if !password.is_empty() {
-        if s.userauth_password(&lab.user, password).is_err() {
+        if let Err(e) = s.userauth_password(&lab.user, password) {
+            // -18 : refusé par la machine ; -37 / -16 : méthode non proposée. Le reste est une panne de connexion
+            if !matches!(e.code(), ssh2::ErrorCode::Session(-18 | -37 | -16 | -33)) {
+                return Err(format!("connexion interrompue pendant l'identification : {}", e.message()));
+            }
             if !methods.contains("password") {
                 return Err(format!("AUTHMETHOD:{methods}"));
             }
@@ -148,6 +171,8 @@ pub fn connect(lab: &Lab, password: &str) -> Result<Session, String> {
     if !s.authenticated() {
         return Err("AUTH".into());
     }
+    // après l'identification seulement : avant, certains serveurs coupent la connexion
+    s.set_keepalive(true, 30);
     s.set_timeout(0);
     Ok(s)
 }
@@ -228,7 +253,7 @@ pub enum Resp {
     Connected { home: String, cleaned: Vec<String> },
     Failed(String),
     Listed(String, Result<Vec<RemoteEntry>, String>),
-    Read(String, Result<String, String>),
+    Read(String, Result<Vec<u8>, String>),
     Done(String),
     Saved(String),
     SaveFailed(String, String),
@@ -271,6 +296,8 @@ fn upload(sftp: &ssh2::Sftp, local: &Path, remote: &str) -> Result<usize, String
         let _ = sftp.mkdir(Path::new(remote), 0o755);
         let mut n = 0;
         for e in std::fs::read_dir(local).map_err(|e| e.to_string())?.flatten() {
+            // un lien vers un dossier peut ramener au dossier de départ : on ne le suit pas
+            if e.path().is_dir() && e.file_type().map(|t| t.is_symlink()).unwrap_or(false) { continue; }
             n += upload(sftp, &e.path(), &join(remote, &e.file_name().to_string_lossy()))?;
         }
         Ok(n)
@@ -287,7 +314,8 @@ fn download(sftp: &ssh2::Sftp, remote: &str, local: &Path) -> Result<usize, Stri
     if st.is_dir() {
         std::fs::create_dir_all(local).map_err(|e| e.to_string())?;
         let mut n = 0;
-        for (p, _) in sftp.readdir(Path::new(remote)).map_err(|e| e.to_string())? {
+        for (p, st) in sftp.readdir(Path::new(remote)).map_err(|e| e.to_string())? {
+            if st.file_type().is_symlink() && sftp.stat(&p).map(|t| t.is_dir()).unwrap_or(true) { continue; }
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             n += download(sftp, &join(remote, &name), &local.join(&name))?;
         }
@@ -314,26 +342,36 @@ impl Conn {
             };
             let home = exec_simple(&s, "pwd").map(|h| h.trim().to_string()).unwrap_or_else(|_| "/".into());
             let mut cleaned = Vec::new();
-            if l2.cleanup {
+            // jamais sur cet ordinateur : le nettoyage arrêterait les programmes de l'utilisateur (et SCode)
+            if l2.cleanup && !is_this_machine(&l2.host) {
                 // arrêt des processus restés d'une séance précédente (non bloquant en cas d'échec)
                 s.set_timeout(10_000);
                 if let Ok(out) = exec_simple(&s, &format!("sh -c {}", q(CLEANUP))) {
                     cleaned = out.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
                 }
-                s.set_timeout(0);
             }
+            // réseau coupé : une demande échoue au bout d'une minute au lieu de bloquer pour toujours
+            s.set_timeout(60_000);
             send(Resp::Connected { home, cleaned });
             let sftp = match s.sftp() {
                 Ok(f) => f,
                 Err(e) => { send(Resp::Failed(format!("SFTP indisponible : {e}"))); return; }
             };
-            while let Ok(req) = rx_req.recv() {
+            loop {
+                let req = match rx_req.recv_timeout(Duration::from_secs(20)) {
+                    Ok(r) => r,
+                    // rien à faire : vérifier que la machine est toujours là
+                    Err(RecvTimeoutError::Timeout) => { if s.keepalive_send().is_err() { break; } continue; }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
                 let r = match req {
                     Req::List(dir) => {
                         let res = sftp.readdir(Path::new(&dir)).map(|v| {
                             let mut out: Vec<RemoteEntry> = v.into_iter().filter_map(|(p, st)| {
                                 let name = p.file_name()?.to_string_lossy().to_string();
-                                Some(RemoteEntry { path: join(&dir, &name), dir: st.is_dir(), name })
+                                // lien vers un dossier : c'est un dossier
+                                let is_dir = st.is_dir() || st.file_type().is_symlink() && sftp.stat(&p).map(|t| t.is_dir()).unwrap_or(false);
+                                Some(RemoteEntry { path: join(&dir, &name), dir: is_dir, name })
                             }).collect();
                             out.sort_by(|a, b| b.dir.cmp(&a.dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
                             out
@@ -348,7 +386,7 @@ impl Conn {
                             let mut data = Vec::new();
                             f.read_to_end(&mut data).map_err(|e| e.to_string())?;
                             if data.iter().take(8000).any(|&b| b == 0) { return Err("fichier binaire".to_string()); }
-                            Ok(String::from_utf8_lossy(&data).replace("\r\n", "\n"))
+                            Ok(data)
                         })();
                         Resp::Read(path, res)
                     }
@@ -391,11 +429,20 @@ pub struct RemoteRun {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     exit: std::sync::Arc<std::sync::Mutex<Option<Option<i32>>>>,
     finished: bool,
+    drained: bool,
+}
+
+/// Annonce, sur la sortie d'erreur, le numéro du processus distant (pour pouvoir l'arrêter).
+const PID_MARK: &str = "\x1eSCPID ";
+
+/// Une lecture non bloquante qui échoue : rien à lire pour l'instant, ou connexion perdue ?
+pub fn lost(e: &std::io::Error) -> bool {
+    !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut)
 }
 
 impl RemoteRun {
     pub fn start(lab: Lab, password: String, cmdline: String, ctx: eframe::egui::Context) -> RemoteRun {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(64); // borné : une boucle de « print » attend l'affichage
         let (stdin, rx_in) = channel::<Vec<u8>>();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let exit = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -408,34 +455,70 @@ impl RemoteRun {
                 Err(e) => { fail(format!("{}\n", friendly(&e, &lab))); *exit2.lock().unwrap() = Some(Some(255)); ctx.request_repaint(); return; }
             };
             let mut ch = match s.channel_session() { Ok(c) => c, Err(e) => { fail(e.to_string()); *exit2.lock().unwrap() = Some(Some(255)); return; } };
+            let cmdline = format!("exec sh -c {}", q(&format!("echo \"{PID_MARK}$$\" >&2; {cmdline}")));
             if let Err(e) = ch.exec(&cmdline) { fail(e.to_string()); *exit2.lock().unwrap() = Some(Some(255)); return; }
             s.set_blocking(false);
             let mut buf = [0u8; 8192];
+            let (mut out8, mut err8) = (crate::runner::Utf8Chunks::default(), crate::runner::Utf8Chunks::default());
+            let mut pid = String::new();
+            let mut head = Some(String::new()); // début de la sortie d'erreur, jusqu'à la ligne du numéro
+            let mut todo: Vec<u8> = Vec::new(); // saisie pas encore envoyée
+            let mut alive = std::time::Instant::now();
             loop {
                 let mut idle = true;
                 if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    // fermer le canal n'arrête pas le programme : on l'arrête par son numéro
+                    if !pid.is_empty() {
+                        s.set_blocking(true);
+                        s.set_timeout(5_000);
+                        let _ = exec_simple(&s, &format!("pkill -KILL -s {pid}; pkill -KILL -P {pid}; kill -KILL {pid}"));
+                    }
                     let _ = ch.close();
                     *exit2.lock().unwrap() = Some(None);
                     break;
                 }
                 match ch.read(&mut buf) {
-                    Ok(n) if n > 0 => { idle = false; send(Out::Stdout(String::from_utf8_lossy(&buf[..n]).to_string())); }
+                    Ok(n) if n > 0 => { idle = false; send(Out::Stdout(out8.push(&buf[..n]))); }
+                    Err(e) if lost(&e) => { fail("\nConnexion à la machine perdue.\n".into()); *exit2.lock().unwrap() = Some(Some(255)); ctx.request_repaint(); break; }
                     _ => {}
                 }
                 match ch.stderr().read(&mut buf) {
-                    Ok(n) if n > 0 => { idle = false; send(Out::Stderr(String::from_utf8_lossy(&buf[..n]).to_string())); }
+                    Ok(n) if n > 0 => {
+                        idle = false;
+                        let mut t = err8.push(&buf[..n]);
+                        if let Some(h) = head.take() {
+                            t = h + &t;
+                            match t.find(PID_MARK).and_then(|a| t[a..].find('\n').map(|b| (a, a + b))) {
+                                Some((a, b)) => {
+                                    pid = t[a + PID_MARK.len()..b].chars().filter(|c| c.is_ascii_digit()).collect();
+                                    t.replace_range(a..b + 1, "");
+                                }
+                                None if t.len() < 4000 => head = Some(std::mem::take(&mut t)),
+                                None => {}
+                            }
+                        }
+                        if !t.is_empty() { send(Out::Stderr(t)); }
+                    }
                     _ => {}
                 }
                 loop {
                     match rx_in.try_recv() {
-                        Ok(d) => { idle = false; let mut off = 0; while off < d.len() {
-                            match ch.write(&d[off..]) { Ok(n) => off += n, Err(_) => std::thread::sleep(Duration::from_millis(5)) } } }
+                        Ok(d) => todo.extend(d),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break,
                     }
                 }
+                if !todo.is_empty() {
+                    if let Ok(n) = ch.write(&todo) { if n > 0 { idle = false; todo.drain(..n); } }
+                }
+                if alive.elapsed().as_secs() >= 20 { alive = std::time::Instant::now(); let _ = s.keepalive_send(); }
                 if ch.eof() {
+                    let rest = out8.end();
+                    if !rest.is_empty() { send(Out::Stdout(rest)); }
+                    let rest = head.take().unwrap_or_default() + &err8.end();
+                    if !rest.is_empty() { send(Out::Stderr(rest)); }
                     s.set_blocking(true);
+                    s.set_timeout(5_000);
                     let _ = ch.wait_close();
                     *exit2.lock().unwrap() = Some(ch.exit_status().ok());
                     ctx.request_repaint();
@@ -444,13 +527,16 @@ impl RemoteRun {
                 if idle { std::thread::sleep(Duration::from_millis(15)); }
             }
         });
-        RemoteRun { rx, stdin, stop, exit, finished: false }
+        RemoteRun { rx, stdin, stop, exit, finished: false, drained: false }
     }
 }
 
 impl Proc for RemoteRun {
     fn try_recv(&mut self) -> Option<Out> {
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(o) => Some(o),
+            Err(e) => { self.drained |= e == TryRecvError::Disconnected; None }
+        }
     }
     fn write(&mut self, text: &str) {
         let _ = self.stdin.send(text.as_bytes().to_vec());
@@ -459,7 +545,7 @@ impl Proc for RemoteRun {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     fn poll_exit(&mut self) -> Option<Option<i32>> {
-        if self.finished { return None; }
+        if self.finished || !self.drained { return None; } // toute la sortie d'abord
         let e = *self.exit.lock().unwrap();
         if let Some(code) = e {
             self.finished = true;
@@ -486,6 +572,20 @@ mod tests {
         assert_eq!(l.user, "ubuntu");
         assert!(quick_parse("").is_none());
         assert!(quick_parse("a b@c").is_none());
+        for t in ["ssh -p 2222 etu@10.0.0.9", "ssh etu@10.0.0.9 -p 2222", "Lab = ssh -p2222 etu@10.0.0.9", "etu@10.0.0.9:2222"] {
+            let l = quick_parse(t).unwrap();
+            assert_eq!((l.user.as_str(), l.host.as_str(), l.port), ("etu", "10.0.0.9", 2222), "{t}");
+        }
+        assert!(quick_parse("ssh -p abc etu@h").is_none());
+    }
+    /// Le nettoyage de début de séance ne doit jamais viser cet ordinateur.
+    #[test]
+    fn this_machine() {
+        for h in ["127.0.0.1", "127.0.1.1", "localhost", "::1", "0.0.0.0"] { assert!(is_this_machine(h), "{h}"); }
+        // adresse de cette machine sur le réseau, s'il y en a un
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if s.connect("192.0.2.1:9").is_ok() { assert!(is_this_machine(&s.local_addr().unwrap().ip().to_string())); }
+        assert!(!is_this_machine("192.0.2.1"));
     }
 }
 
@@ -516,7 +616,7 @@ mod live {
         c.send(Req::List(home.clone()));
         match wait(&c) { Resp::Listed(_, Ok(v)) => assert!(v.iter().any(|e| e.name == "essai.py")), _ => panic!("liste") }
         c.send(Req::Read(format!("{home}/essai.py")));
-        match wait(&c) { Resp::Read(_, Ok(t)) => assert!(t.contains("bonjour")), _ => panic!("lecture") }
+        match wait(&c) { Resp::Read(_, Ok(t)) => assert!(t.starts_with(b"print('bonjour")), _ => panic!("lecture") }
         c.send(Req::Mkdir(format!("{home}/dossier")));
         assert!(matches!(wait(&c), Resp::Done(_)));
         c.send(Req::Rename(format!("{home}/essai.py"), format!("{home}/dossier/essai.py")));
@@ -549,6 +649,33 @@ mod live {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(out.contains("bonjour Anto"), "{out}");
+        // « Arrêter » arrête vraiment le programme sur la machine, même s'il écrit sans fin
+        let pidf = std::env::temp_dir().join(format!("sc-pid-{}", std::process::id()));
+        let code = format!("import os\nopen({:?}, 'w').write(str(os.getpid()))\nwhile True: print('é' * 50)\n", pidf.to_str().unwrap());
+        c.send(Req::Write(format!("{home}/dossier/boucle.py"), code.into_bytes()));
+        assert!(matches!(wait(&c), Resp::Saved(_)));
+        let line = crate::runner::remote_command(&format!("{home}/dossier/boucle.py"), &[]).unwrap();
+        let mut r = RemoteRun::start(lab.clone(), "secret".into(), line, eframe::egui::Context::default());
+        let (mut seen, t) = (String::new(), std::time::Instant::now());
+        while seen.len() < 200_000 && t.elapsed().as_secs() < 15 {
+            match r.try_recv() { Some(Out::Stdout(s) | Out::Stderr(s)) => seen.push_str(&s), None => std::thread::sleep(Duration::from_millis(5)) }
+        }
+        assert!(seen.contains("éé") && !seen.contains('\u{fffd}') && !seen.contains("SCPID"), "{}", &seen.chars().take(300).collect::<String>());
+        let pid = std::fs::read_to_string(&pidf).unwrap();
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        r.kill();
+        drop(r);
+        let t = std::time::Instant::now();
+        while Path::new(&format!("/proc/{pid}")).exists() && t.elapsed().as_secs() < 8 { std::thread::sleep(Duration::from_millis(50)); }
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "le programme distant tourne encore");
+        let _ = std::fs::remove_file(&pidf);
+        // un lien vers un dossier est un dossier
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(format!("{home}/up"), format!("{home}/lien"));
+            c.send(Req::List(home.clone()));
+            match wait(&c) { Resp::Listed(_, Ok(v)) => assert!(v.iter().any(|e| e.name == "lien" && e.dir)), _ => panic!("liste") }
+        }
         c.send(Req::Remove(format!("{home}/dossier")));
         assert!(matches!(wait(&c), Resp::Done(_)));
         // diagnostic d'un port fermé

@@ -657,10 +657,15 @@ impl App {
         let Some(i) = self.cur() else { return };
         let dirty = self.tabs[i].dirty();
         match name {
-            "w" | "write" => {
+            "w" | "write" | "w!" | "write!" => {
                 if !arg.is_empty() {
                     let p = self.resolve(arg);
-                    if let Some(d) = self.tabs[i].doc_mut() { d.remote = None; d.untitled = 0; let r = d.save_as(p); self.report_save(r); }
+                    let same = self.tabs[i].path().map(|x| super::same_path(x, &p)).unwrap_or(false);
+                    if p.exists() && !same && !name.ends_with('!') {
+                        self.vim_msg("E13: le fichier existe (ajoute ! pour l'écraser)");
+                        return;
+                    }
+                    if let Some(d) = self.tabs[i].doc_mut() { let r = d.save_as(p); self.report_save(r); }
                 } else if self.tabs[i].doc().map(|d| d.path.is_none() && d.remote.is_none()).unwrap_or(false) {
                     self.run_action(A::SaveAs, ctx);
                 } else { self.save_tab(i); }
@@ -669,22 +674,30 @@ impl App {
                 if dirty { self.vim_msg("E37: modifications non enregistrées (ajoute ! pour forcer)"); } else { self.close_tab(i, true); }
             }
             "q!" | "quit!" | "bd!" => self.close_tab(i, true),
-            "wq" | "x" | "xit" | "exit" => { if self.save_tab(i) { if let Some(k) = self.cur() { self.close_tab(k, true); } } }
+            "wq" | "x" | "xit" | "exit" | "wq!" | "x!" | "xit!" => self.save_and_close(i),
             "wa" | "wall" => self.run_action(A::SaveAll, ctx),
             "qa" | "qall" | "qa!" | "qall!" | "quitall" => {
                 if name.ends_with('!') { self.allow_quit = true; }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            "wqa" | "xa" | "wqall" | "xall" => { self.run_action(A::SaveAll, ctx); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            "wqa" | "xa" | "wqall" | "xall" | "wqa!" | "xa!" => self.save_all_and_quit(),
             "e" | "edit" => {
                 if arg.is_empty() {
                     if let Some(d) = self.tabs[i].doc_mut() { d.reload_if_changed(); }
-                } else { let p = self.resolve(arg); self.open_file(&p); }
+                } else {
+                    let p = self.resolve(arg);
+                    let open = self.tabs.iter().any(|t| t.path().map(|x| super::same_path(x, &p)).unwrap_or(false));
+                    if p.exists() || open { self.open_file(&p); } else {
+                        // nouveau fichier : créé au premier enregistrement
+                        let mut d = crate::editor::Doc::new_empty(0);
+                        d.moved_to(p);
+                        self.add_tab(Content::Doc(d));
+                    }
+                }
             }
             "e!" | "edit!" => {
-                if let Some(d) = self.tabs[i].doc_mut() {
-                    if let Some(p) = d.path.clone() { if let Ok(t) = std::fs::read_to_string(&p) { d.replace_all(&t, ctx); } }
-                }
+                let r = self.tabs[i].doc_mut().map(|d| d.revert(ctx));
+                if let Some(Err(e)) = r { self.vim_msg(format!("Lecture impossible : {e}")); }
             }
             "enew" | "new" => self.new_doc(),
             "sp" | "split" => self.split_current(true),
@@ -719,7 +732,12 @@ impl App {
 
     /// Chemin tapé dans « :e » / « :w » : relatif au dossier du fichier, sinon au dossier ouvert.
     fn resolve(&self, arg: &str) -> PathBuf {
-        let p = PathBuf::from(arg.replace('~', &std::env::var("HOME").unwrap_or_default()));
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()).unwrap_or_default();
+        let p = match arg.strip_prefix('~') {
+            Some("") => home,
+            Some(r) if r.starts_with(['/', '\\']) => home.join(&r[1..]),
+            _ => PathBuf::from(arg),
+        };
         if p.is_absolute() { return p; }
         let base = self.cur().and_then(|i| self.tabs[i].path().and_then(|f| f.parent().map(|d| d.to_path_buf()))).unwrap_or(self.root.clone());
         if base.join(&p).exists() { base.join(p) } else { self.root.join(p) }

@@ -96,6 +96,8 @@ pub struct Job {
 fn run(mut c: Command) -> Result<String, String> {
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }
+    // les erreurs sont reconnues par leur texte anglais (nm_error), quelle que soit la langue du bureau
+    c.env("LC_ALL", "C.UTF-8").env("LANGUAGE", "en");
     let o = c.output().map_err(|e| format!("commande impossible : {e}"))?;
     let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     if o.status.success() { Ok(out) } else { Err(out) }
@@ -152,17 +154,24 @@ fn route_args(id: &str) -> Vec<String> {
 }
 
 #[cfg(not(windows))]
+fn imported_id(out: &str) -> Option<String> {
+    let a = out.rfind('(')?;
+    let b = out[a..].find(')')? + a;
+    Some(out[a + 1..b].to_string())
+}
+
+#[cfg(not(windows))]
 pub fn import(path: &Path, ctx: &eframe::egui::Context) -> Job {
     let path = path.to_path_buf();
     job("import", ctx, move || {
         let out = run({ let mut c = Command::new("nmcli"); c.args(["connection", "import", "type", "openvpn", "file"]).arg(&path); c })
             .map_err(|e| nm_error(&e))?;
-        // « Connexion « x » (uuid) ajoutée avec succès »
-        if let (Some(a), Some(b)) = (out.find('('), out.find(')')) {
-            let id = out[a + 1..b].to_string();
+        // « Connection 'lab (1)' (uuid) successfully added. » : le nom peut aussi contenir des parenthèses
+        if let Some(id) = imported_id(&out) {
             let mut args = vec!["connection".to_string(), "modify".into(), "uuid".into(), id.clone()];
             args.extend(route_args(&id));
-            let _ = run({ let mut c = Command::new("nmcli"); c.args(&args); c });
+            run({ let mut c = Command::new("nmcli"); c.args(&args); c })
+                .map_err(|e| format!("VPN ajouté, mais ses routes n'ont pas pu être réglées : {}", nm_error(&e)))?;
         }
         Ok("VPN ajouté.".into())
     })
@@ -182,10 +191,13 @@ pub fn connect(v: &Vpn, user: &str, password: &str, ctx: &eframe::egui::Context)
         c.args(["--wait", "45", "connection", "up", "uuid", &id]);
         let mut tmp = None;
         if !password.is_empty() {
-            let p = std::env::temp_dir().join(format!("sc-vpn-{}", std::process::id()));
+            // dossier privé de la session si possible ; jamais un fichier déjà préparé par quelqu'un d'autre
+            let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or(std::env::temp_dir());
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let p = dir.join(format!("sc-vpn-{}-{t}", std::process::id()));
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p)
+                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)
                     .map_err(|e| e.to_string())?;
                 use std::io::Write;
                 let _ = writeln!(f, "vpn.secrets.password:{password}");
@@ -351,6 +363,12 @@ mod tests {
     fn routes() {
         assert_eq!(super::clean_routes("10.11.0.15/28, 10.0.3.7; x 300.1.1.1"), vec!["10.11.0.0/28", "10.0.3.7/32"]);
         assert_eq!(super::netmask(28), "255.255.255.240");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn imported() {
+        assert_eq!(super::imported_id("Connection 'lab (1)' (12ab-34) successfully added.\n").as_deref(), Some("12ab-34"));
+        assert_eq!(super::imported_id("rien"), None);
     }
 }
 

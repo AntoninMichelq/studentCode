@@ -281,15 +281,7 @@ impl App {
             ui.separator();
             if icons::menu_action(ui, Some((Icon::Save, p.blue)), "Enregistrer", &keys["save"], has_tab).clicked() { if let Some(i) = self.cur() { self.save_tab(i); } ui.close(); }
             if icons::menu_action(ui, Some((Icon::Save, p.blue)), "Enregistrer sous…", &keys["save_as"], has_tab).clicked() {
-                if let Some(i) = self.cur() {
-                    if let Some(f) = rfd::FileDialog::new().set_directory(&self.root).save_file() {
-                        if let Some(d) = self.tabs[i].doc_mut() {
-                            d.remote = None;
-                            let r = d.save_as(f);
-                            self.report_save(r);
-                        }
-                    }
-                }
+                self.save_as();
                 ui.close();
             }
             ui.separator();
@@ -333,7 +325,7 @@ impl App {
                 let (ic, c, t) = if stopped { (Icon::Continue, p.green, "Continuer") } else { (Icon::Debug, p.orange, "Déboguer") };
                 if icons::menu_action(ui, Some((ic, c)), t, &keys["debug"], idle || stopped).clicked() { if stopped { self.dbg_cmd("continue"); } else { self.start(true); } ui.close(); }
             }
-            if icons::menu_action(ui, Some((Icon::Stop, p.red)), "Arrêter", &keys["stop"], !idle).clicked() { self.stop(); ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Stop, p.red)), "Arrêter", &keys["stop"], !idle).clicked() { self.stop_program(); ui.close(); }
             if py {
                 ui.separator();
                 if icons::menu_action(ui, Some((Icon::Over, p.blue)), "Pas à pas", &keys["step_over"], stopped).clicked() { self.dbg_cmd("next"); ui.close(); }
@@ -528,13 +520,13 @@ impl App {
             let r = icons::line_edit(ui, &p, &mut self.find_text, "Rechercher", egui::Id::new("find"), true, field);
             // Entrée : suivante, Maj+Entrée : précédente
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { act = if ui.input(|i| i.modifiers.shift) { 2 } else { 1 }; r.request_focus(); }
-            if icons::push_button(ui, &p, None, "↑", false, true, btn_w(ui, "↑"), 28.0).clicked() { act = 2; }
-            if icons::push_button(ui, &p, None, "↓", false, true, btn_w(ui, "↓"), 28.0).clicked() { act = 1; }
+            if icons::push_button(ui, &p, Some((Icon::ChevUp, p.fg)), "", false, true, btn_w(ui, "↑"), 28.0).clicked() { act = 2; }
+            if icons::push_button(ui, &p, Some((Icon::ChevDown, p.fg)), "", false, true, btn_w(ui, "↓"), 28.0).clicked() { act = 1; }
             let r2 = icons::line_edit(ui, &p, &mut self.replace_text, "Remplacer par", egui::Id::new("replace"), true, field);
             if r2.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { act = 3; r2.request_focus(); }
             if icons::push_button(ui, &p, None, "Remplacer", false, true, btn_w(ui, "Remplacer"), 28.0).clicked() { act = 3; }
             if icons::push_button(ui, &p, None, "Tout", false, true, btn_w(ui, "Tout"), 28.0).clicked() { act = 4; }
-            if icons::push_button(ui, &p, None, "✕", false, true, btn_w(ui, "✕"), 28.0).on_hover_text("Fermer (Échap)").clicked() { self.find_open = false; }
+            if icons::push_button(ui, &p, Some((Icon::Close, p.fg)), "", false, true, btn_w(ui, "✕"), 28.0).on_hover_text("Fermer (Échap)").clicked() { self.find_open = false; }
         });
         let (ft, rt) = (self.find_text.clone(), self.replace_text.clone());
         let mut info = None;
@@ -929,7 +921,6 @@ impl App {
         let Some(mut d) = self.dialog.take() else { return };
         let p = self.p;
         let mut keep = true;
-        let enter = |ui: &egui::Ui, r: &egui::Response| (r.lost_focus() || r.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
         let mut win = |title: &str, body: &mut dyn FnMut(&mut egui::Ui) -> bool| {
             egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| { ui.set_min_width(360.0); if !body(ui) { keep = false; } });
@@ -938,6 +929,8 @@ impl App {
         // première image de la fenêtre : son champ prend le clavier (sinon ce qu'on tape part dans
         // l'éditeur, qui l'avait avant)
         let first = ctx.data_mut(|m| { let k = egui::Id::new("dialog_shown"); let was = m.get_temp::<bool>(k).unwrap_or(false); m.insert_temp(k, true); !was });
+        // la touche Entrée qui vient d'ouvrir la fenêtre ne doit pas la valider aussitôt (mot de passe vide envoyé)
+        let enter = |ui: &egui::Ui, r: &egui::Response| !first && (r.lost_focus() || r.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
         let is_file = matches!(d, Dialog::NewFile(..));
         match &mut d {
             Dialog::NewFile(dir, name) | Dialog::NewDir(dir, name) => {
@@ -1041,7 +1034,7 @@ impl App {
                     open
                 });
                 if let Some(i) = i {
-                    if choice == 1 && self.save_tab(i) { self.close_tab(i, true); }
+                    if choice == 1 { self.save_and_close(i); }
                     if choice == 2 { self.close_tab(i, true); }
                 }
             }
@@ -1057,10 +1050,8 @@ impl App {
                     });
                     open
                 });
-                if choice == 1 {
-                    for i in 0..self.tabs.len() { if self.tabs[i].dirty() { self.save_tab(i); } }
-                }
-                if choice > 0 {
+                if choice == 1 { self.save_all_and_quit(); }
+                if choice == 2 {
                     self.allow_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }

@@ -156,6 +156,11 @@ pub fn load_fonts(ctx: &egui::Context, code_file: &str, ui_file: &str) {
         fonts.font_data.insert("ui".into(), std::sync::Arc::new(egui::FontData::from_owned(b)));
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "ui".into());
     }
+    // flèches et symboles (→ ⌫ ␣ ✓…) absents d'Ubuntu et des polices d'egui : une police qui les a, en dernier
+    if let Some(b) = first(&["DejaVuSans.ttf", "seguisym.ttf", "NotoSansSymbols2-Regular.ttf", "FreeSans.ttf"]) {
+        fonts.font_data.insert("symbols".into(), std::sync::Arc::new(egui::FontData::from_owned(b)));
+        for f in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] { fonts.families.entry(f).or_default().push("symbols".into()); }
+    }
     // famille « bold » : toujours définie (sinon egui s'arrête), avec repli sur la police normale
     let mut bold_fam = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or(prop);
     if let Some(b) = bold {
