@@ -291,14 +291,25 @@ fn exec_simple(s: &Session, cmd: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Profondeur maximale des envois/téléchargements récursifs (un lien symbolique cyclique ne doit
+/// pas faire récursion infinie -> débordement de pile).
+const MAX_TREE_DEPTH: usize = 64;
+
 fn upload(sftp: &ssh2::Sftp, local: &Path, remote: &str) -> Result<usize, String> {
+    upload_inner(sftp, local, remote, 0)
+}
+
+fn upload_inner(sftp: &ssh2::Sftp, local: &Path, remote: &str, depth: usize) -> Result<usize, String> {
+    if depth >= MAX_TREE_DEPTH {
+        return Ok(0);
+    }
     if local.is_dir() {
         let _ = sftp.mkdir(Path::new(remote), 0o755);
         let mut n = 0;
         for e in std::fs::read_dir(local).map_err(|e| e.to_string())?.flatten() {
             // un lien vers un dossier peut ramener au dossier de départ : on ne le suit pas
             if e.path().is_dir() && e.file_type().map(|t| t.is_symlink()).unwrap_or(false) { continue; }
-            n += upload(sftp, &e.path(), &join(remote, &e.file_name().to_string_lossy()))?;
+            n += upload_inner(sftp, &e.path(), &join(remote, &e.file_name().to_string_lossy()), depth + 1)?;
         }
         Ok(n)
     } else {
@@ -310,6 +321,13 @@ fn upload(sftp: &ssh2::Sftp, local: &Path, remote: &str) -> Result<usize, String
 }
 
 fn download(sftp: &ssh2::Sftp, remote: &str, local: &Path) -> Result<usize, String> {
+    download_inner(sftp, remote, local, 0)
+}
+
+fn download_inner(sftp: &ssh2::Sftp, remote: &str, local: &Path, depth: usize) -> Result<usize, String> {
+    if depth >= MAX_TREE_DEPTH {
+        return Ok(0);
+    }
     let st = sftp.stat(Path::new(remote)).map_err(|e| e.to_string())?;
     if st.is_dir() {
         std::fs::create_dir_all(local).map_err(|e| e.to_string())?;
@@ -317,7 +335,9 @@ fn download(sftp: &ssh2::Sftp, remote: &str, local: &Path) -> Result<usize, Stri
         for (p, st) in sftp.readdir(Path::new(remote)).map_err(|e| e.to_string())? {
             if st.file_type().is_symlink() && sftp.stat(&p).map(|t| t.is_dir()).unwrap_or(true) { continue; }
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            n += download(sftp, &join(remote, &name), &local.join(&name))?;
+            // « . » / « .. » / entrée vide : ne pas rappeler download sur le même dossier
+            if name.is_empty() || name == "." || name == ".." { continue; }
+            n += download_inner(sftp, &join(remote, &name), &local.join(&name), depth + 1)?;
         }
         Ok(n)
     } else {
@@ -369,6 +389,8 @@ impl Conn {
                         let res = sftp.readdir(Path::new(&dir)).map(|v| {
                             let mut out: Vec<RemoteEntry> = v.into_iter().filter_map(|(p, st)| {
                                 let name = p.file_name()?.to_string_lossy().to_string();
+                                // « . » / « .. » / nom vide : entrées sans intérêt (et boucle infinie)
+                                if name.is_empty() || name == "." || name == ".." { return None; }
                                 // lien vers un dossier : c'est un dossier
                                 let is_dir = st.is_dir() || st.file_type().is_symlink() && sftp.stat(&p).map(|t| t.is_dir()).unwrap_or(false);
                                 Some(RemoteEntry { path: join(&dir, &name), dir: is_dir, name })
@@ -449,14 +471,14 @@ impl RemoteRun {
         let (stop2, exit2) = (stop.clone(), exit.clone());
         std::thread::spawn(move || {
             let send = |o: Out| { let _ = tx.send(o); ctx.request_repaint(); };
-            let fail = |m: String| { let _ = tx.send(Out::Stderr(m)); };
+            let fail = |m: String| { let _ = tx.send(Out::Stderr(m)); ctx.request_repaint(); };
             let s = match connect(&lab, &password) {
                 Ok(s) => s,
-                Err(e) => { fail(format!("{}\n", friendly(&e, &lab))); *exit2.lock().unwrap() = Some(Some(255)); ctx.request_repaint(); return; }
+                Err(e) => { fail(format!("{}\n", friendly(&e, &lab))); *exit2.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(255)); ctx.request_repaint(); return; }
             };
-            let mut ch = match s.channel_session() { Ok(c) => c, Err(e) => { fail(e.to_string()); *exit2.lock().unwrap() = Some(Some(255)); return; } };
+            let mut ch = match s.channel_session() { Ok(c) => c, Err(e) => { fail(e.to_string()); *exit2.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(255)); ctx.request_repaint(); return; } };
             let cmdline = format!("exec sh -c {}", q(&format!("echo \"{PID_MARK}$$\" >&2; {cmdline}")));
-            if let Err(e) = ch.exec(&cmdline) { fail(e.to_string()); *exit2.lock().unwrap() = Some(Some(255)); return; }
+            if let Err(e) = ch.exec(&cmdline) { fail(e.to_string()); *exit2.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(255)); ctx.request_repaint(); return; }
             s.set_blocking(false);
             let mut buf = [0u8; 8192];
             let (mut out8, mut err8) = (crate::runner::Utf8Chunks::default(), crate::runner::Utf8Chunks::default());
@@ -474,12 +496,12 @@ impl RemoteRun {
                         let _ = exec_simple(&s, &format!("pkill -KILL -s {pid}; pkill -KILL -P {pid}; kill -KILL {pid}"));
                     }
                     let _ = ch.close();
-                    *exit2.lock().unwrap() = Some(None);
+                    *exit2.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
                     break;
                 }
                 match ch.read(&mut buf) {
                     Ok(n) if n > 0 => { idle = false; send(Out::Stdout(out8.push(&buf[..n]))); }
-                    Err(e) if lost(&e) => { fail("\nConnexion à la machine perdue.\n".into()); *exit2.lock().unwrap() = Some(Some(255)); ctx.request_repaint(); break; }
+                    Err(e) if lost(&e) => { fail("\nConnexion à la machine perdue.\n".into()); *exit2.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(255)); ctx.request_repaint(); break; }
                     _ => {}
                 }
                 match ch.stderr().read(&mut buf) {
@@ -520,7 +542,7 @@ impl RemoteRun {
                     s.set_blocking(true);
                     s.set_timeout(5_000);
                     let _ = ch.wait_close();
-                    *exit2.lock().unwrap() = Some(ch.exit_status().ok());
+                    *exit2.lock().unwrap_or_else(|e| e.into_inner()) = Some(ch.exit_status().ok());
                     ctx.request_repaint();
                     break;
                 }
@@ -546,7 +568,7 @@ impl Proc for RemoteRun {
     }
     fn poll_exit(&mut self) -> Option<Option<i32>> {
         if self.finished || !self.drained { return None; } // toute la sortie d'abord
-        let e = *self.exit.lock().unwrap();
+        let e = *self.exit.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(code) = e {
             self.finished = true;
             return Some(code);

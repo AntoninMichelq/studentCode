@@ -359,9 +359,10 @@ fn order_list(ui: &mut egui::Ui, p: &Palette, id: &str, list: &mut Vec<String>, 
         }
     });
     if let Some((i, up)) = mv {
-        if up { list.swap(i, i - 1); } else { list.swap(i, i + 1); }
+        if up && i > 0 && i < list.len() { list.swap(i, i - 1); }
+        else if !up && i + 1 < list.len() { list.swap(i, i + 1); }
     }
-    if let Some(i) = del { list.remove(i); }
+    if let Some(i) = del { if i < list.len() { list.remove(i); } }
 }
 
 fn font_combo(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, code: bool) {

@@ -233,7 +233,7 @@ impl App {
             "split_r" => A::SplitRight, "ssh" => A::Ssh, "vpn" => A::Vpn, "settings" => A::Settings,
             "pause" => { self.dbg_cmd("pause"); return; }
             "split_d" => {
-                if let Some(i) = self.cur() { let (u, pa) = (self.tabs[i].uid, self.tabs[i].pane); self.split_tab(u, pa, true); }
+                if let Some(i) = self.cur() { if let Some(t) = self.tabs.get(i) { let (u, pa) = (t.uid, t.pane); self.split_tab(u, pa, true); } }
                 return;
             }
             _ => return,
@@ -270,23 +270,24 @@ impl App {
         ui.set_min_width(170.0);
         let has_tab = self.cur().is_some();
         let keys: std::collections::HashMap<&'static str, String> = crate::settings::ACTIONS.iter().map(|a| (a.id(), self.cfg.shortcut_text(*a))).collect();
+        let key = |id: &str| keys.get(id).cloned().unwrap_or_default();
         ui.menu_button("Fichier", |ui| {
             ui.set_min_width(330.0);
-            if icons::menu_action(ui, Some((Icon::New, p.fg)), "Nouveau fichier", &keys["new"], true).clicked() { self.new_doc(); ui.close(); }
-            if icons::menu_action(ui, Some((Icon::Open, p.yellow)), "Ouvrir un fichier…", &keys["open_file"], true).clicked() {
+            if icons::menu_action(ui, Some((Icon::New, p.fg)), "Nouveau fichier", &key("new"), true).clicked() { self.new_doc(); ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Open, p.yellow)), "Ouvrir un fichier…", &key("open_file"), true).clicked() {
                 if let Some(f) = rfd::FileDialog::new().set_directory(&self.root).pick_file() { self.open_file(&f); }
                 ui.close();
             }
-            if icons::menu_action(ui, Some((Icon::Open, p.yellow)), "Ouvrir un dossier…", &keys["open_folder"], true).clicked() { self.open_folder_dialog(); ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Open, p.yellow)), "Ouvrir un dossier…", &key("open_folder"), true).clicked() { self.open_folder_dialog(); ui.close(); }
             ui.separator();
-            if icons::menu_action(ui, Some((Icon::Save, p.blue)), "Enregistrer", &keys["save"], has_tab).clicked() { if let Some(i) = self.cur() { self.save_tab(i); } ui.close(); }
-            if icons::menu_action(ui, Some((Icon::Save, p.blue)), "Enregistrer sous…", &keys["save_as"], has_tab).clicked() {
+            if icons::menu_action(ui, Some((Icon::Save, p.blue)), "Enregistrer", &key("save"), has_tab).clicked() { if let Some(i) = self.cur() { self.save_tab(i); } ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Save, p.blue)), "Enregistrer sous…", &key("save_as"), has_tab).clicked() {
                 self.save_as();
                 ui.close();
             }
             ui.separator();
-            if icons::menu_action(ui, Some((Icon::Close, p.comment)), "Fermer l'onglet", &keys["close_tab"], has_tab).clicked() { if let Some(i) = self.cur() { self.close_tab(i, false); } ui.close(); }
-            if icons::menu_action(ui, None, "Quitter", &keys["quit"], true).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Close, p.comment)), "Fermer l'onglet", &key("close_tab"), has_tab).clicked() { if let Some(i) = self.cur() { self.close_tab(i, false); } ui.close(); }
+            if icons::menu_action(ui, None, "Quitter", &key("quit"), true).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); ui.close(); }
         });
         ui.menu_button("Édition", |ui| {
             ui.set_min_width(330.0);
@@ -304,14 +305,14 @@ impl App {
                 ui.close();
             }
             ui.separator();
-            if icons::menu_action(ui, Some((Icon::Search, p.cyan)), "Rechercher / Remplacer", &keys["find"], has_tab).clicked() {
+            if icons::menu_action(ui, Some((Icon::Search, p.cyan)), "Rechercher / Remplacer", &key("find"), has_tab).clicked() {
                 self.find_open = true;
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("find")));
                 ui.close();
             }
-            if icons::menu_action(ui, None, "Aller à la ligne…", &keys["goto"], has_tab).clicked() { self.dialog = Some(Dialog::Goto(String::new())); ui.close(); }
-            if icons::menu_action(ui, None, "Commenter / décommenter", &keys["comment"], has_tab).clicked() {
-                if let Some(i) = self.cur() { if let Some(d) = self.tabs[i].doc_mut() { d.pending_comment = true; } }
+            if icons::menu_action(ui, None, "Aller à la ligne…", &key("goto"), has_tab).clicked() { self.dialog = Some(Dialog::Goto(String::new())); ui.close(); }
+            if icons::menu_action(ui, None, "Commenter / décommenter", &key("comment"), has_tab).clicked() {
+                if let Some(i) = self.cur() { if let Some(d) = self.tabs.get_mut(i).and_then(|t| t.doc_mut()) { d.pending_comment = true; } }
                 ui.close();
             }
         });
@@ -320,20 +321,20 @@ impl App {
             let idle = !self.running();
             let stopped = self.debugging() && !self.frames.is_empty();
             let py = self.module.is_some();
-            if icons::menu_action(ui, Some((Icon::Run, p.green)), "Exécuter", &keys["run"], idle).clicked() { self.start(false); ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Run, p.green)), "Exécuter", &key("run"), idle).clicked() { self.start(false); ui.close(); }
             if py {
                 let (ic, c, t) = if stopped { (Icon::Continue, p.green, "Continuer") } else { (Icon::Debug, p.orange, "Déboguer") };
-                if icons::menu_action(ui, Some((ic, c)), t, &keys["debug"], idle || stopped).clicked() { if stopped { self.dbg_cmd("continue"); } else { self.start(true); } ui.close(); }
+                if icons::menu_action(ui, Some((ic, c)), t, &key("debug"), idle || stopped).clicked() { if stopped { self.dbg_cmd("continue"); } else { self.start(true); } ui.close(); }
             }
-            if icons::menu_action(ui, Some((Icon::Stop, p.red)), "Arrêter", &keys["stop"], !idle).clicked() { self.stop_program(); ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Stop, p.red)), "Arrêter", &key("stop"), !idle).clicked() { self.stop_program(); ui.close(); }
             if py {
                 ui.separator();
-                if icons::menu_action(ui, Some((Icon::Over, p.blue)), "Pas à pas", &keys["step_over"], stopped).clicked() { self.dbg_cmd("next"); ui.close(); }
-                if icons::menu_action(ui, Some((Icon::Into, p.blue)), "Entrer", &keys["step_into"], stopped).clicked() { self.dbg_cmd("step"); ui.close(); }
-                if icons::menu_action(ui, Some((Icon::Outof, p.blue)), "Sortir", &keys["step_out"], stopped).clicked() { self.dbg_cmd("return"); ui.close(); }
+                if icons::menu_action(ui, Some((Icon::Over, p.blue)), "Pas à pas", &key("step_over"), stopped).clicked() { self.dbg_cmd("next"); ui.close(); }
+                if icons::menu_action(ui, Some((Icon::Into, p.blue)), "Entrer", &key("step_into"), stopped).clicked() { self.dbg_cmd("step"); ui.close(); }
+                if icons::menu_action(ui, Some((Icon::Outof, p.blue)), "Sortir", &key("step_out"), stopped).clicked() { self.dbg_cmd("return"); ui.close(); }
                 if icons::menu_action(ui, Some((Icon::Pause, p.blue)), "Pause", "", self.debugging() && !stopped).clicked() { self.dbg_cmd("pause"); ui.close(); }
                 ui.separator();
-                if icons::menu_action(ui, Some((Icon::Bp, p.red)), "Point d'arrêt", &keys["breakpoint"], has_tab).clicked() { self.toggle_bp_here(); ui.close(); }
+                if icons::menu_action(ui, Some((Icon::Bp, p.red)), "Point d'arrêt", &key("breakpoint"), has_tab).clicked() { self.toggle_bp_here(); ui.close(); }
                 if icons::menu_action(ui, None, "Supprimer tous les points d'arrêt", "", true).clicked() {
                     for t in self.tabs.iter_mut() { if let Some(d) = t.doc_mut() { d.breakpoints.clear(); } }
                     ui.close();
@@ -345,7 +346,7 @@ impl App {
         ui.menu_button("Outils", |ui| {
             ui.set_min_width(330.0);
             if self.module.is_some() {
-                if icons::menu_action(ui, Some((Icon::Libs, p.magenta)), "Bibliothèques", &keys["libs"], true).clicked() {
+                if icons::menu_action(ui, Some((Icon::Libs, p.magenta)), "Bibliothèques", &key("libs"), true).clicked() {
                     self.libs_open = true;
                     if !self.pkg_loaded { self.pip_list(); }
                     ui.close();
@@ -359,7 +360,7 @@ impl App {
                 }
                 ui.separator();
             }
-            if icons::menu_action(ui, Some((Icon::Server, p.cyan)), "Connexion SSH (labs)", &keys["ssh"], true).clicked() {
+            if icons::menu_action(ui, Some((Icon::Server, p.cyan)), "Connexion SSH (labs)", &key("ssh"), true).clicked() {
                 self.show_explorer = true; self.side = SideTab::Ssh; ui.close();
             }
             if icons::menu_action(ui, Some((Icon::Shield, p.green)), "VPN", "", true).clicked() {
@@ -368,12 +369,12 @@ impl App {
         });
         ui.menu_button("Volets", |ui| {
             ui.set_min_width(330.0);
-            if icons::menu_action(ui, Some((Icon::SplitR, p.blue)), "Scinder à droite", &keys["split_right"], has_tab).clicked() {
-                if let Some(i) = self.cur() { let (u, pa) = (self.tabs[i].uid, self.tabs[i].pane); self.split_tab(u, pa, false); }
+            if icons::menu_action(ui, Some((Icon::SplitR, p.blue)), "Scinder à droite", &key("split_right"), has_tab).clicked() {
+                if let Some(i) = self.cur() { if let Some(t) = self.tabs.get(i) { let (u, pa) = (t.uid, t.pane); self.split_tab(u, pa, false); } }
                 ui.close();
             }
             if icons::menu_action(ui, Some((Icon::SplitD, p.blue)), "Scinder en bas", "", has_tab).clicked() {
-                if let Some(i) = self.cur() { let (u, pa) = (self.tabs[i].uid, self.tabs[i].pane); self.split_tab(u, pa, true); }
+                if let Some(i) = self.cur() { if let Some(t) = self.tabs.get(i) { let (u, pa) = (t.uid, t.pane); self.split_tab(u, pa, true); } }
                 ui.close();
             }
             ui.separator();
@@ -381,22 +382,22 @@ impl App {
         });
         ui.menu_button("Affichage", |ui| {
             ui.set_min_width(330.0);
-            if icons::menu_check(ui, self.show_explorer, "Panneau latéral", &keys["toggle_side"]).clicked() { self.show_explorer = !self.show_explorer; ui.close(); }
-            if icons::menu_check(ui, self.show_bottom, "Panneau du bas", &keys["toggle_bottom"]).clicked() { self.show_bottom = !self.show_bottom; ui.close(); }
-            if icons::menu_action(ui, Some((Icon::Terminal, p.green)), "Terminal", &keys["terminal"], true).clicked() {
+            if icons::menu_check(ui, self.show_explorer, "Panneau latéral", &key("toggle_side")).clicked() { self.show_explorer = !self.show_explorer; ui.close(); }
+            if icons::menu_check(ui, self.show_bottom, "Panneau du bas", &key("toggle_bottom")).clicked() { self.show_bottom = !self.show_bottom; ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Terminal, p.green)), "Terminal", &key("terminal"), true).clicked() {
                 self.show_bottom = true; self.bottom = Bottom::Terminal(0); ui.close();
             }
-            if icons::menu_action(ui, Some((Icon::Terminal, p.green)), "Nouveau terminal", &keys["new_terminal"], true).clicked() {
+            if icons::menu_action(ui, Some((Icon::Terminal, p.green)), "Nouveau terminal", &key("new_terminal"), true).clicked() {
                 self.new_terminal_like(self.bottom); ui.close();
             }
             ui.separator();
-            if icons::menu_action(ui, None, "Agrandir le texte", &keys["zoom_in"], true).clicked() { self.zoom(1.0, ctx); }
-            if icons::menu_action(ui, None, "Réduire le texte", &keys["zoom_out"], true).clicked() { self.zoom(-1.0, ctx); }
+            if icons::menu_action(ui, None, "Agrandir le texte", &key("zoom_in"), true).clicked() { self.zoom(1.0, ctx); }
+            if icons::menu_action(ui, None, "Réduire le texte", &key("zoom_out"), true).clicked() { self.zoom(-1.0, ctx); }
             ui.separator();
             if icons::menu_check(ui, self.cfg.side_right, "Panneau latéral à droite", "").clicked() { self.cfg.side_right = !self.cfg.side_right; self.cfg_dirty = true; ui.close(); }
             if icons::menu_check(ui, self.cfg.bottom_right, "Panneau du bas à droite", "").clicked() { self.cfg.bottom_right = !self.cfg.bottom_right; self.cfg_dirty = true; ui.close(); }
             if icons::menu_check(ui, self.cfg.debug_left, "Débogage à gauche", "").clicked() { self.cfg.debug_left = !self.cfg.debug_left; self.cfg_dirty = true; ui.close(); }
-            if icons::menu_check(ui, self.cfg.vim_mode, "Mode Vim (raccourcis LazyVim)", &keys["toggle_vim"]).clicked() { self.cfg.vim_mode = !self.cfg.vim_mode; self.cfg_dirty = true; ui.close(); }
+            if icons::menu_check(ui, self.cfg.vim_mode, "Mode Vim (raccourcis LazyVim)", &key("toggle_vim")).clicked() { self.cfg.vim_mode = !self.cfg.vim_mode; self.cfg_dirty = true; ui.close(); }
             if icons::menu_check(ui, self.cfg.show_statusbar, "Barre d'état", "").clicked() { self.cfg.show_statusbar = !self.cfg.show_statusbar; self.cfg_dirty = true; ui.close(); }
             ui.separator();
             ui.menu_button("Thème", |ui| {
@@ -406,7 +407,7 @@ impl App {
                 }
             });
             ui.separator();
-            if icons::menu_action(ui, Some((Icon::Settings, p.fg)), "Paramètres…", &keys["settings"], true).clicked() { self.settings_open = true; ui.close(); }
+            if icons::menu_action(ui, Some((Icon::Settings, p.fg)), "Paramètres…", &key("settings"), true).clicked() { self.settings_open = true; ui.close(); }
         });
         ui.menu_button("Aide", |ui| {
             ui.set_min_width(330.0);
@@ -414,7 +415,7 @@ impl App {
             ui.label(RichText::new(format!("Module PyScripter : {}", if self.module.is_some() { "installé" } else { "non installé" })).color(p.comment));
             ui.label(RichText::new(format!("Module Lecteur PDF : {}", if self.pdf_module { "installé" } else { "non installé" })).color(p.comment));
             ui.separator();
-            let k = |id: &str| { let t = &keys[id]; if t.is_empty() { "—".to_string() } else { t.clone() } };
+            let k = |id: &str| { let t = keys.get(id).map(String::as_str).unwrap_or(""); if t.is_empty() { "—".to_string() } else { t.to_string() } };
             ui.label(format!("{} exécuter · {} arrêter · {} déboguer / continuer\n{} point d'arrêt · {} / {} / {} pas à pas\n\
                       {} nouveau · {} ouvrir · {} enregistrer · {} fermer\n\
                       {} rechercher · {} commenter · {} aller à la ligne\n\
@@ -442,7 +443,7 @@ impl App {
                 let width = |ui: &egui::Ui, t: &str, font: &FontId| ui.fonts_mut(|fo| fo.layout_no_wrap(t.to_string(), font.clone(), p.fg)).size().x;
                 // bloc du mode : NORMAL / INSERT / VISUAL / COMMAND en mode Vim (couleurs de lualine),
                 // « EDITION » sinon
-                let vim = if self.cfg.vim_mode { self.cur().and_then(|i| self.tabs[i].doc()).map(|d| (d.vim.mode, d.vim.cmdline.is_some())) } else { None };
+                let vim = if self.cfg.vim_mode { self.cur().and_then(|i| self.tabs.get(i)).and_then(|t| t.doc()).map(|d| (d.vim.mode, d.vim.cmdline.is_some())) } else { None };
                 let (mode, mcol) = match vim {
                     Some((_, true)) => ("COMMAND", p.orange),
                     Some((m, _)) => (m.name(), match m { crate::vim::Mode::Normal => p.blue, crate::vim::Mode::Insert => p.green, _ => p.magenta }),
@@ -478,7 +479,7 @@ impl App {
                 ui.painter().text(sr.center(), Align2::CENTER_CENTER, &seg, f.clone(), p.blue);
                 let mut rx = sr.min.x - 18.0;
                 let mut right: Vec<(String, Color32)> = Vec::new();
-                if let Some(d) = self.cur().and_then(|i| self.tabs[i].doc()) { right.push((format!("Ln {}, Col {}", d.cursor_line, d.cursor_col), p.fg)); }
+                if let Some(d) = self.cur().and_then(|i| self.tabs.get(i)).and_then(|t| t.doc()) { right.push((format!("Ln {}, Col {}", d.cursor_line, d.cursor_col), p.fg)); }
                 let ssh_on = self.sessions.iter().filter(|s| s.connected).count();
                 if ssh_on > 0 { right.push((format!("SSH : {ssh_on}"), p.green)); }
                 if self.vpns.iter().any(|v| v.active) { right.push(("VPN".into(), p.green)); }
@@ -489,7 +490,7 @@ impl App {
                     rx -= w + 18.0;
                 }
                 let clip = Rect::from_min_max(egui::pos2(x, full.min.y), egui::pos2(rx.max(x), full.max.y));
-                let file = match self.cur().map(|i| &self.tabs[i]) {
+                let file = match self.cur().and_then(|i| self.tabs.get(i)) {
                     Some(t) => match t.doc().and_then(|d| d.remote.as_ref()) {
                         Some((_, rp, lab)) => format!("SSH {lab} : {rp}"),
                         None => t.path().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "sans titre".into()),
@@ -542,6 +543,7 @@ impl App {
                     let mut last = 0;
                     let n = hits.len();
                     for (b, be) in hits {
+                        if b < last || be > d.text.len() { continue; }
                         out.push_str(&d.text[last..b]);
                         out.push_str(&rt);
                         last = be;
@@ -677,7 +679,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, bar_h), Sense::hover());
                 let resp = ui.interact(r, egui::Id::new(("bottom_tab", label.as_str())), Sense::click_and_drag());
                 if resp.drag_started() { act = Some((0, tab)); }
-                rects.push((groups[k].to_string(), r, resp.clone()));
+                rects.push((groups.get(k).copied().unwrap_or("term").to_string(), r, resp.clone()));
                 if sel {
                     ui.painter().rect_filled(r, 0.0, p.bg);
                     ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width(), 2.0)), 0.0, p.blue);
@@ -893,7 +895,7 @@ impl App {
         if v.expandable && depth < 7 {
             crate::explorer::branch_arrow(ui.painter(), egui::pos2(r.min.x + indent + 10.0 - 14.0 + 14.0, r.center().y), st.is_open(), p.comment);
         }
-        let clip = |x0: f32, x1: f32| Rect::from_min_max(egui::pos2(x0, r.min.y), egui::pos2(x1, r.max.y));
+        let clip = |x0: f32, x1: f32| Rect::from_min_max(egui::pos2(x0, r.min.y), egui::pos2(x1.max(x0), r.max.y));
         ui.painter().with_clip_rect(clip(r.min.x, cols[1])).text(egui::pos2(r.min.x + indent + 22.0, r.center().y), Align2::LEFT_CENTER, &v.name, mono.clone(), p.blue);
         ui.painter().with_clip_rect(clip(cols[1], cols[2])).text(egui::pos2(cols[1] + 4.0, r.center().y), Align2::LEFT_CENTER, &v.ty, mono.clone(), p.comment);
         ui.painter().with_clip_rect(clip(cols[2], r.max.x)).text(egui::pos2(cols[2] + 4.0, r.center().y), Align2::LEFT_CENTER, &v.repr, mono,

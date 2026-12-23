@@ -71,7 +71,8 @@ pub fn paint_named(p: &Painter, name: &'static str, c: Pos2, size: f32, col: Col
 }
 
 fn snap(p: &Painter, c: Pos2) -> Pos2 {
-    let ppp = p.ctx().pixels_per_point();
+    // ppp ne devrait jamais être 0 (division par zéro), mais on le borne par prudence
+    let ppp = p.ctx().pixels_per_point().max(0.1);
     pos2((c.x * ppp).round() / ppp, (c.y * ppp).round() / ppp)
 }
 
@@ -173,6 +174,7 @@ pub fn menu_item(ui: &mut egui::Ui, icon: Icon, col: Color32, text: &str) -> egu
 pub fn push_button(ui: &mut egui::Ui, pal: &crate::theme::Palette, icon: Option<(Icon, Color32)>, text: &str,
                    primary: bool, enabled: bool, w: f32, h: f32) -> egui::Response {
     let w = if w <= 0.0 { ui.available_width() } else { w };
+    let w = w.max(1.0);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), if enabled { Sense::click() } else { Sense::hover() });
     let resp = tolerant(ui, resp);
     let bg = if primary {
@@ -193,6 +195,7 @@ pub fn push_button(ui: &mut egui::Ui, pal: &crate::theme::Palette, icon: Option<
 pub fn line_edit(ui: &mut egui::Ui, pal: &crate::theme::Palette, text: &mut String, hint: &str, id: egui::Id,
                  enabled: bool, w: f32) -> egui::Response {
     let w = if w <= 0.0 { ui.available_width() } else { w };
+    let w = w.max(1.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
     let foc = ui.memory(|m| m.has_focus(id));
     ui.painter().rect_filled(r, 5.0, pal.bg);

@@ -64,7 +64,7 @@ pub fn answer_queries(data: &[u8], tail: &mut Vec<u8>, cursor: (u16, u16)) -> Ve
             // la question doit finir dans ce morceau-ci (sinon elle a déjà eu sa réponse)
             if len > 0 && end + len > skip {
                 match q {
-                    b"6n" => out.extend_from_slice(format!("\x1b[{};{}R", cursor.0 + 1, cursor.1 + 1).as_bytes()),
+                    b"6n" => out.extend_from_slice(format!("\x1b[{};{}R", cursor.0.saturating_add(1), cursor.1.saturating_add(1)).as_bytes()),
                     b"5n" => out.extend_from_slice(b"\x1b[0n"),
                     _ => out.extend_from_slice(b"\x1b[?1;2c"),
                 }
@@ -89,10 +89,10 @@ pub fn probe() -> Result<(), String> {
     t.write(b"echo SC_TERM_OK\r");
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let txt = t.parser.lock().unwrap().screen().contents();
+        let txt = t.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().contents();
         if txt.lines().any(|l| l.trim() == "SC_TERM_OK") { t.kill(); return Ok(()); }
     }
-    let txt = t.parser.lock().unwrap().screen().contents();
+    let txt = t.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().contents();
     t.kill();
     Err(format!("le shell ne répond pas (écran : {:?})", txt.chars().take(200).collect::<String>()))
 }
@@ -162,16 +162,16 @@ impl Terminal {
         let (tx, rx) = std::sync::mpsc::channel::<SshMsg>();
         self.ssh = Some(tx);
         self.fresh_screen();
-        self.parser.lock().unwrap().process(format!("Connexion à {}…\r\n", lab.label()).as_bytes());
-        *self.alive.lock().unwrap() = true;
+        self.parser.lock().unwrap_or_else(|e| e.into_inner()).process(format!("Connexion à {}…\r\n", lab.label()).as_bytes());
+        *self.alive.lock().unwrap_or_else(|e| e.into_inner()) = true;
         let (parser, alive, err, ctx) = (self.parser.clone(), self.alive.clone(), self.error.clone(), ctx.clone());
         let size = self.size;
         let start_dir = self.pending_cd.take();
         std::thread::spawn(move || {
             let fail = |m: String| {
-                parser.lock().unwrap().process(format!("\r\n\x1b[31m{m}\x1b[0m\r\n").as_bytes());
-                *err.lock().unwrap() = Some(m);
-                *alive.lock().unwrap() = false;
+                parser.lock().unwrap_or_else(|e| e.into_inner()).process(format!("\r\n\x1b[31m{m}\x1b[0m\r\n").as_bytes());
+                *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+                *alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 ctx.request_repaint();
             };
             let s = match crate::ssh::connect(&lab, &pw) {
@@ -194,7 +194,7 @@ impl Terminal {
             loop {
                 let mut idle = true;
                 match ch.read(&mut buf) {
-                    Ok(n) if n > 0 => { idle = false; parser.lock().unwrap().process(&buf[..n]); ctx.request_repaint(); }
+                    Ok(n) if n > 0 => { idle = false; parser.lock().unwrap_or_else(|e| e.into_inner()).process(&buf[..n]); ctx.request_repaint(); }
                     Err(e) if crate::ssh::lost(&e) => break,
                     _ => {}
                 }
@@ -203,7 +203,7 @@ impl Terminal {
                     match m {
                         SshMsg::Data(d) => todo.extend(d),
                         SshMsg::Resize(r, c) => { let _ = ch.request_pty_size(c as u32, r as u32, None, None); }
-                        SshMsg::Close => { let _ = ch.close(); *alive.lock().unwrap() = false; ctx.request_repaint(); return; }
+                        SshMsg::Close => { let _ = ch.close(); *alive.lock().unwrap_or_else(|e| e.into_inner()) = false; ctx.request_repaint(); return; }
                     }
                 }
                 // un peu à la fois, en continuant de lire : un gros collage ne bloque pas et n'est pas coupé
@@ -214,8 +214,8 @@ impl Terminal {
                 if ch.eof() { break; }
                 if idle { std::thread::sleep(std::time::Duration::from_millis(12)); }
             }
-            parser.lock().unwrap().process("\r\n[session SSH terminée — Entrée pour se reconnecter]\r\n".as_bytes());
-            *alive.lock().unwrap() = false;
+            parser.lock().unwrap_or_else(|e| e.into_inner()).process("\r\n[session SSH terminée — Entrée pour se reconnecter]\r\n".as_bytes());
+            *alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
             ctx.request_repaint();
         });
     }
@@ -230,7 +230,7 @@ impl Terminal {
     }
 
     pub fn running(&self) -> bool {
-        *self.alive.lock().unwrap()
+        *self.alive.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn start(&mut self, cwd: &Path, ctx: &egui::Context) -> Result<(), String> {
@@ -238,7 +238,7 @@ impl Terminal {
         let pair = pty.openpty(PtySize { rows: self.size.0, cols: self.size.1, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| e.to_string())?;
         let py = if matches!(self.kind, Kind::Repl) { crate::runner::python() } else { None };
-        let mut cmd = if let Some(py) = py {
+        let mut cmd = if let Some(py) = py.filter(|v| !v.is_empty()) {
             let mut c = CommandBuilder::new(&py[0]);
             for a in &py[1..] { c.arg(a); }
             c.arg("-q");
@@ -276,7 +276,7 @@ impl Terminal {
         self.writer = Some(writer.clone());
         self.master = Some(pair.master);
         self.fresh_screen();
-        *self.alive.lock().unwrap() = true;
+        *self.alive.lock().unwrap_or_else(|e| e.into_inner()) = true;
         let parser = self.parser.clone();
         let alive = self.alive.clone();
         let ctx = ctx.clone();
@@ -289,7 +289,7 @@ impl Terminal {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let cursor = {
-                            let mut p = parser.lock().unwrap();
+                            let mut p = parser.lock().unwrap_or_else(|e| e.into_inner());
                             p.process(&buf[..n]);
                             p.screen().cursor_position()
                         };
@@ -304,7 +304,7 @@ impl Terminal {
                 }
             }
             let _ = child.wait();
-            *alive.lock().unwrap() = false;
+            *alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
             ctx.request_repaint();
         });
         Ok(())
@@ -351,7 +351,7 @@ impl Terminal {
 
     /// Fait défiler l'historique (positif : vers le haut).
     fn scroll_by(&mut self, lines: i64) {
-        let mut prs = self.parser.lock().unwrap();
+        let mut prs = self.parser.lock().unwrap_or_else(|e| e.into_inner());
         let n = (prs.screen().scrollback() as i64 + lines).max(0) as usize;
         prs.screen_mut().set_scrollback(n);
     }
@@ -361,7 +361,7 @@ impl Terminal {
             return;
         }
         self.size = (rows, cols);
-        self.parser.lock().unwrap().screen_mut().set_size(nz(rows), nz(cols));
+        self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen_mut().set_size(nz(rows), nz(cols));
         if let Some(m) = self.master.as_ref() {
             let _ = m.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         }
@@ -377,16 +377,23 @@ impl Terminal {
                 Kind::Local | Kind::Repl => {
                     let dir = self.pending_cd.take().map(std::path::PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
                     if let Err(e) = self.start(&dir, ui.ctx()) {
-                        self.parser.lock().unwrap().process(format!("Impossible de lancer le shell : {e}\r\n").as_bytes());
+                        self.parser.lock().unwrap_or_else(|e| e.into_inner()).process(format!("Impossible de lancer le shell : {e}\r\n").as_bytes());
                     }
                 }
                 Kind::Ssh(..) => self.start_ssh(ui.ctx()),
             }
         }
         let (cw, ch) = ui.fonts_mut(|f| (f.glyph_width(font, 'M'), f.row_height(font)));
-        let avail = ui.available_size();
-        let cols = ((avail.x - 8.0) / cw).floor().max(10.0) as u16;
-        let rows = (avail.y / ch).floor().max(2.0) as u16;
+        // taille de glyphe : jamais 0, NaN ou infinie (sinon division par zéro / colonnes infinies)
+        let cw = if cw.is_finite() { cw.max(1.0) } else { 1.0 };
+        let ch = if ch.is_finite() { ch.max(1.0) } else { 1.0 };
+        let mut avail = ui.available_size();
+        if !avail.x.is_finite() { avail.x = 800.0; }
+        if !avail.y.is_finite() { avail.y = 600.0; }
+        avail.x = avail.x.max(1.0);
+        avail.y = avail.y.max(1.0);
+        let cols = ((avail.x - 8.0) / cw).floor().clamp(10.0, 500.0) as u16;
+        let rows = (avail.y / ch).floor().clamp(2.0, 200.0) as u16;
         self.resize(rows, cols);
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let id = resp.id;
@@ -401,8 +408,8 @@ impl Terminal {
         }
         let origin = rect.min + Vec2::new(4.0, 0.0);
         let cell_at = |pos: egui::Pos2| -> (u16, u16) {
-            let c = ((pos.x - origin.x) / cw).floor().clamp(0.0, (cols - 1) as f32) as u16;
-            let r = ((pos.y - origin.y) / ch).floor().clamp(0.0, (rows - 1) as f32) as u16;
+            let c = ((pos.x - origin.x) / cw).floor().clamp(0.0, cols.saturating_sub(1) as f32) as u16;
+            let r = ((pos.y - origin.y) / ch).floor().clamp(0.0, rows.saturating_sub(1) as f32) as u16;
             (r, c)
         };
         // sélection à la souris
@@ -440,7 +447,7 @@ impl Terminal {
         // dessin
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, p.bg);
-        let prs = self.parser.lock().unwrap();
+        let prs = self.parser.lock().unwrap_or_else(|e| e.into_inner());
         let screen = prs.screen();
         let sel = self.sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
         for r in 0..rows {
@@ -514,14 +521,14 @@ impl Terminal {
             self.writer = None;
             self.master = None;
             // une session SSH a déjà affiché son message de fin
-            if self.ssh.take().is_none() { self.parser.lock().unwrap().process("\r\n[terminé — Entrée pour relancer]\r\n".as_bytes()); }
+            if self.ssh.take().is_none() { self.parser.lock().unwrap_or_else(|e| e.into_inner()).process("\r\n[terminé — Entrée pour relancer]\r\n".as_bytes()); }
         }
     }
 
     /// Colle du texte (mode « collage encadré » si le programme le demande, comme bash).
     fn paste(&mut self, t: &str) {
         self.scroll_to_bottom();
-        let bracketed = self.parser.lock().unwrap().screen().bracketed_paste();
+        let bracketed = self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().bracketed_paste();
         if bracketed {
             self.write(b"\x1b[200~");
             self.write(t.as_bytes());
@@ -533,14 +540,26 @@ impl Terminal {
 
     fn selection_text(&self) -> Option<String> {
         let ((r0, c0), (r1, c1)) = self.sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) })?;
-        let prs = self.parser.lock().unwrap();
-        Some(prs.screen().contents_between(r0, c0, r1, c1 + 1))
+        let prs = self.parser.lock().unwrap_or_else(|e| e.into_inner());
+        let screen = prs.screen();
+        let (rows, cols) = screen.size();
+        let (rows, cols) = (rows.get(), cols.get());
+        // la sélection peut dater d'avant un redimensionnement : hors écran -> rien à copier
+        if r0 >= rows || c0 >= cols {
+            return Some(String::new());
+        }
+        let r1 = r1.min(rows - 1);
+        let c1 = c1.min(cols - 1);
+        if (r0, c0) > (r1, c1) {
+            return Some(String::new());
+        }
+        Some(screen.contents_between(r0, c0, r1, c1.saturating_add(1)))
     }
 
     fn handle_input(&mut self, ui: &mut egui::Ui) {
         let events = ui.input(|i| i.events.clone());
-        let app_cursor = self.parser.lock().unwrap().screen().application_cursor();
-        let bracketed = self.parser.lock().unwrap().screen().bracketed_paste();
+        let app_cursor = self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().application_cursor();
+        let bracketed = self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().bracketed_paste();
         for ev in events {
             match ev {
                 egui::Event::Text(t) => {
@@ -612,7 +631,7 @@ impl Terminal {
     }
 
     fn scroll_to_bottom(&mut self) {
-        self.parser.lock().unwrap().screen_mut().set_scrollback(0);
+        self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen_mut().set_scrollback(0);
     }
 }
 

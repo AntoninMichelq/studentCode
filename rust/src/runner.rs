@@ -425,6 +425,7 @@ pub static PY_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 pub fn detect_python_version(ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let Some(py) = python() else { return };
+        if py.is_empty() { return; }
         let mut c = std::process::Command::new(&py[0]);
         c.args(&py[1..]).args(["-c", "import sys;print(sys.version.split()[0], sys.prefix != sys.base_prefix)"]);
         #[cfg(windows)]

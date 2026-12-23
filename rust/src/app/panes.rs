@@ -16,13 +16,14 @@ impl App {
             }
             Layout::Split { vertical, ratio, a, b } => {
                 let gap = 5.0;
+                let mut r = if (*ratio).is_finite() { (*ratio).clamp(0.12, 0.88) } else { 0.5 };
                 let (ra, rb, sep) = if *vertical {
-                    let y = rect.min.y + rect.height() * ratio;
+                    let y = rect.min.y + rect.height() * r;
                     (Rect::from_min_max(rect.min, egui::pos2(rect.max.x, y - gap / 2.0)),
                      Rect::from_min_max(egui::pos2(rect.min.x, y + gap / 2.0), rect.max),
                      Rect::from_min_max(egui::pos2(rect.min.x, y - gap / 2.0), egui::pos2(rect.max.x, y + gap / 2.0)))
                 } else {
-                    let x = rect.min.x + rect.width() * ratio;
+                    let x = rect.min.x + rect.width() * r;
                     (Rect::from_min_max(rect.min, egui::pos2(x - gap / 2.0, rect.max.y)),
                      Rect::from_min_max(egui::pos2(x + gap / 2.0, rect.min.y), rect.max),
                      Rect::from_min_max(egui::pos2(x - gap / 2.0, rect.min.y), egui::pos2(x + gap / 2.0, rect.max.y)))
@@ -30,14 +31,16 @@ impl App {
                 let mut first = Vec::new();
                 a.panes(&mut first);
                 let resp = ui.interact(sep, egui::Id::new(("sep", first.first().copied().unwrap_or(0), *vertical)), Sense::drag());
-                let mut r = *ratio;
                 if resp.hovered() || resp.dragged() {
                     ui.ctx().set_cursor_icon(if *vertical { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
                 }
                 if resp.dragged() {
                     if let Some(pos) = resp.interact_pointer_pos() {
-                        r = if *vertical { (pos.y - rect.min.y) / rect.height() } else { (pos.x - rect.min.x) / rect.width() };
-                        r = r.clamp(0.12, 0.88);
+                        let denom = if *vertical { rect.height() } else { rect.width() };
+                        if denom > 1.0 {
+                            let nr = if *vertical { (pos.y - rect.min.y) / denom } else { (pos.x - rect.min.x) / denom };
+                            if nr.is_finite() { r = nr.clamp(0.12, 0.88); }
+                        }
                     }
                 }
                 ui.painter().rect_filled(sep, 0.0, if resp.hovered() || resp.dragged() { self.p.blue.gamma_multiply(0.6) } else { self.p.bg_dark });
@@ -87,8 +90,8 @@ impl App {
             self.focus_pane = pane;
         }
         let focused = self.focus_pane == pane;
-        let active = self.active_in(pane);
-        if let Some(a) = active { self.pane_active.insert(pane, self.tabs[a].uid); }
+        let active = self.active_in(pane).filter(|i| *i < self.tabs.len());
+        if let Some(a) = active { if let Some(t) = self.tabs.get(a) { self.pane_active.insert(pane, t.uid); } }
         // ---- barre d'onglets
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 32.0));
         ui.painter().rect_filled(bar, 0.0, p.bg_dark);
@@ -101,7 +104,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for &i in &ids {
-                        let t = &self.tabs[i];
+                        let Some(t) = self.tabs.get(i) else { continue };
                         let is_active = Some(i) == active;
                         let title = t.title();
                         // fichier distant : « Serveur ⇄ App.java » (comme la version Python)
@@ -141,13 +144,13 @@ impl App {
                             .or_else(|| t.doc().and_then(|d| d.remote.as_ref()).map(|(_, rp, lab)| format!("{lab}:{rp}")));
                         if resp.clicked() {
                             if hover_close { self.pane_ops.push(PaneOp::Close(uid)); }
-                            else { self.pane_active.insert(pane, uid); self.focus_pane = pane; if let Some(d) = self.tabs[i].doc_mut() { d.reload_if_changed(); d.want_focus = true; } }
+                            else { self.pane_active.insert(pane, uid); self.focus_pane = pane; if let Some(d) = self.tabs.get_mut(i).and_then(|t| t.doc_mut()) { d.reload_if_changed(); d.want_focus = true; } }
                         }
                         if resp.middle_clicked() { self.pane_ops.push(PaneOp::Close(uid)); }
                         if resp.drag_started() {
                             self.drag_tab = Some(uid);
                             // glisser (ou cliquer en bougeant un peu) affiche aussi l'onglet
-                            if !hover_close { self.pane_active.insert(pane, uid); self.focus_pane = pane; if let Some(d) = self.tabs[i].doc_mut() { d.want_focus = true; } }
+                            if !hover_close { self.pane_active.insert(pane, uid); self.focus_pane = pane; if let Some(d) = self.tabs.get_mut(i).and_then(|t| t.doc_mut()) { d.want_focus = true; } }
                         }
                         let others: Vec<usize> = self.panes().into_iter().filter(|x| *x != pane).collect();
                         resp.context_menu(|ui| {

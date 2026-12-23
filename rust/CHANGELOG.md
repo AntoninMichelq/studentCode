@@ -15,6 +15,8 @@
 - **Terminal** : « Relancer » arrête l'ancien shell, F1 à F12 et Ctrl+flèches, Maj+Page préc./suiv.
 - **VPN et pip** : import d'un « lab (1).ovpn », erreurs reconnues dans toutes les langues, pip dans un
   environnement virtuel choisi dans les Paramètres.
+- **Plantages** : PDF, images, polices et sessions abîmés, liens de dossiers en boucle, caractères
+  accentués dans la coloration, valeurs manquantes dans le débogueur.
 
 ## 2.1.1
 
