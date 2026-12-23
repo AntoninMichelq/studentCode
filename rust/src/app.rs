@@ -81,7 +81,10 @@ impl Layout {
     fn load(s: &LayoutSave) -> Layout {
         match s {
             LayoutSave::Leaf(p) => Layout::Leaf(*p),
-            LayoutSave::Split(v, r, a, b) => Layout::Split { vertical: *v, ratio: *r, a: Box::new(Layout::load(a)), b: Box::new(Layout::load(b)) },
+            LayoutSave::Split(v, r, a, b) => {
+                let r = if (*r).is_finite() { (*r).clamp(0.12, 0.88) } else { 0.5 };
+                Layout::Split { vertical: *v, ratio: r, a: Box::new(Layout::load(a)), b: Box::new(Layout::load(b)) }
+            }
         }
     }
     fn save_debug(&self) -> String {
@@ -272,6 +275,17 @@ pub struct App {
     recent: Vec<PathBuf>,
     run_args: String,
     allow_quit: bool,
+    /// quitter dès que tous les fichiers sont enregistrés (les fichiers distants le sont un peu plus tard)
+    quit_when_saved: bool,
+    /// onglets à fermer dès que leur machine a confirmé l'enregistrement
+    close_when_saved: BTreeSet<u64>,
+    /// fichier distant à exécuter dès qu'il est enregistré
+    run_when_saved: Option<u64>,
+    /// lab à connecter dès que la liste des VPN est connue
+    lab_waiting: Option<Lab>,
+    window_focused: bool,
+    /// début de la marque de fin du programme, reçu en deux morceaux
+    out_hold: String,
     title: String,
     new_count: usize,
     ctx: egui::Context,
@@ -388,7 +402,7 @@ impl App {
         let sess: SessionFile = raw_sess.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         // premier lancement : on reprend le thème choisi dans la version Python s'il y en a un
         let theme_name = if sess.theme.is_empty() { theme::DEFAULT_THEME.to_string() } else { sess.theme.clone() };
-        let font_size = if sess.font_size >= 9.0 { sess.font_size } else { 14.67 }; // 11 pt, comme la version Python
+        let font_size = if sess.font_size.is_finite() && sess.font_size >= 9.0 { sess.font_size.clamp(9.0, 28.0) } else { 14.67 }; // 11 pt, comme la version Python
         let p = theme::palette(&theme_name);
         theme::apply(&cc.egui_ctx, &p, font_size);
         let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
@@ -404,7 +418,7 @@ impl App {
             side: match sess.side { 1 => SideTab::Ssh, 2 => SideTab::Vpn, _ => SideTab::Files },
             show_explorer: !sess.hide_explorer, show_bottom: !sess.hide_bottom, find_open: false,
             find_text: String::new(), replace_text: String::new(), find_info: String::new(), dialog: None,
-            status: None, recent: sess.recent.clone(), run_args: sess.run_args.clone(), allow_quit: false,
+            status: None, recent: sess.recent.clone(), run_args: sess.run_args.clone(), allow_quit: false, quit_when_saved: false, close_when_saved: BTreeSet::new(), run_when_saved: None, lab_waiting: None, window_focused: true, out_hold: String::new(),
             title: String::new(), new_count: 0, ctx: cc.egui_ctx.clone(), logo: None,
             labs: ssh::load_labs(), sessions: Vec::new(), ssh_sel: 0, ssh_new: false, cfg, settings_open: false, settings_page: 0, key_capture: None, menu_request: false, leader: None, leader_pending: Vec::new(), picker: None, harpoon: BTreeMap::new(), recent_files: Vec::new(), zen: None, prev_tab: None, focus_terminal: false, vim_queue: Vec::new(), pending_end: None, bp_store: BTreeMap::new(), autosave_tab: None, autosave_focus: true, cfg_dirty: false, discord: crate::discord::Presence::start(), last_edit: None, dbg_eval: String::new(), ssh_hidden: false, start_url: String::new(), libs_open: false, quick: String::new(), diag: None,
             vpns: Vec::new(), vpn_sel: None, vpn_list: None, vpn_job: None, vpn_status: String::new(),
@@ -428,8 +442,7 @@ impl App {
             Some(a) => {
                 let a = dunce(&a);
                 if let Some(parent) = a.parent() {
-                    let keep = sess.root.as_ref().map(|r| a.starts_with(r)).unwrap_or(false);
-                    app.set_root(if keep { sess.root.clone().unwrap() } else { parent.to_path_buf() });
+                    app.set_root(if let Some(r) = sess.root.clone().filter(|r| a.starts_with(r)) { r } else { parent.to_path_buf() });
                 }
                 app.open_file(&a);
             }
@@ -448,7 +461,7 @@ impl App {
                 for (f, pane) in &sess.files {
                     let pdf = f.extension().map(|e| e.eq_ignore_ascii_case("pdf")).unwrap_or(false);
                     if f.exists() && !(pdf && !app.pdf_module) {
-                        app.focus_pane = if ps.contains(pane) { *pane } else { ps[0] };
+                        app.focus_pane = if ps.contains(pane) { *pane } else { ps.first().copied().unwrap_or(0) };
                         app.open_file(f);
                     }
                 }
@@ -457,7 +470,7 @@ impl App {
                         app.pane_active.insert(*pane, t.uid);
                     }
                 }
-                app.focus_pane = if ps.contains(&sess.focus) { sess.focus } else { ps[0] };
+                app.focus_pane = if ps.contains(&sess.focus) { sess.focus } else { ps.first().copied().unwrap_or(0) };
                 app.cleanup_panes();
             }
         }
@@ -544,7 +557,7 @@ impl App {
         self.recent.insert(0, dir.clone());
         self.recent.truncate(8);
         self.explorer.refresh();
-        self.terms[0].cd(&dir); // le terminal suit le dossier ouvert
+        if let Some(t) = self.terms.first_mut() { t.cd(&dir); } // le terminal suit le dossier ouvert
     }
 
     fn open_folder_dialog(&mut self) {
@@ -588,6 +601,7 @@ impl App {
     }
 
     fn activate(&mut self, i: usize) {
+        if i >= self.tabs.len() { return; }
         let (pane, uid) = (self.tabs[i].pane, self.tabs[i].uid);
         if let Some(old) = self.pane_active.get(&self.focus_pane).copied() { if old != uid { self.prev_tab = Some(old); } }
         self.pane_active.insert(pane, uid);
@@ -650,11 +664,12 @@ impl App {
     }
 
     fn save_tab(&mut self, i: usize) -> bool {
+        if i >= self.tabs.len() { return true; }
         let trim = self.cfg.trim_on_save;
         let Some(d) = self.tabs[i].doc_mut() else { return true };
         if trim { d.trim_trailing(); }
         if let Some((key, path, _)) = d.remote.clone() {
-            let data = d.text.clone().into_bytes();
+            let data = d.encode();
             match self.sessions.iter().find(|s| s.conn.lab.key() == key && s.connected) {
                 Some(s) => {
                     // marqué enregistré seulement quand la machine a confirmé (Resp::Saved)
@@ -670,12 +685,64 @@ impl App {
             }
         }
         if d.path.is_none() {
-            let Some(p) = rfd::FileDialog::new().set_directory(&self.root).save_file() else { return false };
+            let name = d.title();
+            let Some(p) = rfd::FileDialog::new().set_directory(&self.root).set_file_name(&name).save_file() else { return false };
             let r = d.save_as(p);
             return self.report_save(r);
         }
         let r = d.save();
         self.report_save(r)
+    }
+
+    /// Enregistre puis ferme l'onglet. Un fichier distant n'est fermé que quand sa machine a confirmé.
+    pub(crate) fn save_and_close(&mut self, i: usize) {
+        if !self.save_tab(i) { return; }
+        if self.tabs[i].dirty() { self.close_when_saved.insert(self.tabs[i].uid); } else { self.close_tab(i, true); }
+    }
+
+    /// Enregistre tout puis quitte, sauf si un enregistrement échoue ou est annulé.
+    pub(crate) fn save_all_and_quit(&mut self) {
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].dirty() && !self.save_tab(i) { return; }
+        }
+        self.quit_when_saved = true;
+        self.ctx.request_repaint();
+    }
+
+    /// Suite des enregistrements confirmés : fermer, exécuter, quitter.
+    fn after_saves(&mut self, ctx: &egui::Context) {
+        let ready: Vec<u64> = self.close_when_saved.iter().copied()
+            .filter(|u| !self.tabs.iter().any(|t| t.uid == *u && t.dirty())).collect();
+        for u in ready {
+            self.close_when_saved.remove(&u);
+            if let Some(i) = self.tabs.iter().position(|t| t.uid == u) { self.close_tab(i, true); }
+        }
+        if self.quit_when_saved {
+            if !self.tabs.iter().any(|t| t.dirty()) {
+                self.quit_when_saved = false;
+                self.allow_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if self.pending_saves.is_empty() {
+                self.quit_when_saved = false; // un enregistrement a échoué : on reste
+            }
+        }
+        if let Some(u) = self.run_when_saved {
+            let Some(i) = self.tabs.iter().position(|t| t.uid == u) else { self.run_when_saved = None; return };
+            if !self.tabs[i].dirty() {
+                self.run_when_saved = None;
+                if self.cur() == Some(i) { self.start(false); }
+            } else if self.pending_saves.is_empty() {
+                self.run_when_saved = None;
+            }
+        }
+    }
+
+    /// Un enregistrement distant n'aboutira pas : rien n'est fermé ni quitté.
+    fn forget_saves(&mut self, key: &str) {
+        self.pending_saves.retain(|(k, _), _| k != key);
+        self.close_when_saved.clear();
+        self.quit_when_saved = false;
+        self.run_when_saved = None;
     }
 
     fn clear_output_for_run(&mut self) {
@@ -755,12 +822,13 @@ impl App {
             let Some(empty) = panes.iter().find(|p| !self.tabs.iter().any(|t| t.pane == **p)).copied() else { break };
             self.layout.remove(empty);
             self.pane_active.remove(&empty);
-            if self.focus_pane == empty { self.focus_pane = self.panes()[0]; }
+            if self.focus_pane == empty { self.focus_pane = self.panes().first().copied().unwrap_or(0); }
         }
         let panes = self.panes();
-        if !panes.contains(&self.focus_pane) { self.focus_pane = panes[0]; }
+        if !panes.contains(&self.focus_pane) { self.focus_pane = panes.first().copied().unwrap_or(0); }
+        let fallback = panes.first().copied().unwrap_or(0);
         for t in self.tabs.iter_mut() {
-            if !panes.contains(&t.pane) { t.pane = panes[0]; }
+            if !panes.contains(&t.pane) { t.pane = fallback; }
         }
     }
 
@@ -801,7 +869,9 @@ impl App {
             if k == 0 {
                 if let Some(last) = self.output.last_mut() {
                     if last.1 == kind && !last.0.ends_with('\n') {
-                        last.0.push_str(part);
+                        // une ligne sans fin est coupée, pour que l'affichage reste rapide
+                        if last.0.len() + part.len() > 20_000 { last.0.push('\n'); self.output.push((part.to_string(), kind)); }
+                        else { last.0.push_str(part); }
                         continue;
                     }
                 }
@@ -813,8 +883,9 @@ impl App {
                 self.output.push((part.to_string(), kind));
             }
         }
-        if self.output.len() > 6000 {
-            self.output.drain(..1000);
+        // nombre de lignes constant une fois plein : sinon l'affichage saute pendant une longue sortie
+        if self.output.len() > 5000 {
+            self.output.drain(..self.output.len() - 5000);
         }
     }
 
@@ -837,9 +908,13 @@ impl App {
         for k in 0..self.tabs.len() {
             if k != i && !self.cfg.save_before_run { continue; }
             let save = self.tabs[k].doc().map(|d| d.dirty() && (d.path.is_some() || d.remote.is_some())).unwrap_or(false);
-            if save { self.save_tab(k); }
+            if save && !self.save_tab(k) && k == i { return; } // on n'exécute pas une ancienne version
         }
-        let args: Vec<String> = self.run_args.split_whitespace().map(String::from).collect();
+        if self.tabs[i].doc().map(|d| d.remote.is_some() && d.dirty()).unwrap_or(false) {
+            self.run_when_saved = Some(self.tabs[i].uid); // la machine n'a pas encore confirmé
+            return;
+        }
+        let args = runner::split_args(&self.run_args);
         // fichier d'une machine distante : exécuté sur cette machine
         if let Some((key, rpath, label)) = self.tabs[i].doc().and_then(|d| d.remote.clone()) {
             if debug {
@@ -865,7 +940,7 @@ impl App {
         if self.tabs[i].doc().map(|d| d.path.is_none()).unwrap_or(true) && !self.save_tab(i) {
             return;
         }
-        let path = self.tabs[i].doc().and_then(|d| d.path.clone()).unwrap();
+        let Some(path) = self.tabs.get(i).and_then(|t| t.doc()).and_then(|d| d.path.clone()) else { return };
         let folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let is_py = path.extension().map(|e| e == "py" || e == "pyw").unwrap_or(false);
         self.clear_output_for_run();
@@ -877,13 +952,20 @@ impl App {
         let cmd;
         if is_py && self.module.is_some() {
             let Some(py) = py else { self.out(runner::PYTHON_MISSING, OutKind::Error); return };
-            let module = self.module.clone().unwrap();
+            if py.is_empty() { self.out(runner::PYTHON_MISSING, OutKind::Error); return; }
+            let Some(module) = self.module.clone() else { return };
             let mut c = std::process::Command::new(&py[0]);
             c.args(&py[1..]).arg("-u");
             if debug {
-                let breaks: Vec<(String, usize)> = self.tabs.iter().filter_map(|t| t.doc())
-                    .filter_map(|d| d.path.as_ref().map(|p| (p, &d.breakpoints)))
-                    .flat_map(|(p, b)| b.iter().map(move |l| (p.to_string_lossy().to_string(), *l))).collect();
+                // fichiers Python ouverts, et ceux du même dossier fermés avec des points d'arrêt
+                let is_python = |p: &Path| p.extension().map(|e| e == "py" || e == "pyw").unwrap_or(false);
+                let mut all: BTreeMap<String, Vec<usize>> = self.bp_store.iter()
+                    .filter(|(p, _)| Path::new(p).starts_with(&folder) && Path::new(p).is_file()).map(|(p, b)| (p.clone(), b.clone())).collect();
+                for d in self.tabs.iter().filter_map(|t| t.doc()) {
+                    if let Some(p) = &d.path { all.insert(p.to_string_lossy().to_string(), d.breakpoints.iter().copied().collect()); }
+                }
+                let breaks: Vec<(String, usize)> = all.into_iter().filter(|(p, _)| is_python(Path::new(p)))
+                    .flat_map(|(p, b)| b.into_iter().map(move |l| (p.clone(), l))).collect();
                 let stop_entry = if breaks.is_empty() { "1" } else { "0" };
                 match Session::listen(breaks, self.ctx.clone()) {
                     Ok((s, port)) => {
@@ -916,13 +998,23 @@ impl App {
         let label = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         // mêmes messages que la version Python
         self.out(&format!("── {} : {label} ──\n", if debug { "Débogage" } else { "Exécution" }), OutKind::Info);
-        match runner::spawn(cmd) {
+        match runner::spawn(cmd, &self.ctx) {
             Ok(r) => self.run = Some(Box::new(r)),
-            Err(e) => { self.out(&format!("Lancement impossible : {e}\n"), OutKind::Error); self.dbg = None; }
+            Err(e) => { self.out(&format!("Lancement impossible : {e}\n"), OutKind::Error); self.dbg = None; self.mode = Mode::Plain; }
         }
     }
 
+    /// Arrêt demandé par l'utilisateur (bouton, menu, Maj+F5).
+    pub(crate) fn stop_program(&mut self) {
+        let (active, repl) = (self.running(), self.repl);
+        self.stop();
+        if active { self.out(if repl { "\n── Interpréteur fermé ──\n" } else { "\n── Programme arrêté ──\n" }, OutKind::Warn); }
+    }
+
     fn stop(&mut self) {
+        self.pending_end = None;
+        self.out_hold.clear();
+        self.run_when_saved = None;
         if let Some(r) = self.run.as_mut() {
             if !r.finished() {
                 r.kill();
@@ -945,21 +1037,31 @@ impl App {
     }
 
     fn poll(&mut self) {
-        // sortie du programme : la fin est relevée avant de vider le canal, pour ne rien perdre
+        // sortie du programme
         let mut chunks = Vec::new();
         let mut exit = None;
         if let Some(r) = self.run.as_mut() {
-            if let Some(code) = r.poll_exit() {
-                exit = Some(code);
-            }
-            while let Some(o) = r.try_recv() {
+            // quantité limitée à chaque image : une boucle de « print » ne bloque pas l'interface
+            while chunks.len() < 40 {
+                let Some(o) = r.try_recv() else { break };
                 chunks.push(o);
             }
+            // la fin n'est annoncée qu'une fois toute la sortie lue
+            if !r.finished() { exit = r.poll_exit(); }
+            if exit.is_none() && !r.finished() { self.ctx.request_repaint_after(if chunks.len() == 40 { Duration::from_millis(30) } else { Duration::from_millis(250) }); }
         }
         for o in chunks {
             match o {
                 Out::Stdout(t) => {
-                    let t = runner::strip_ansi(&t);
+                    let mut t = std::mem::take(&mut self.out_hold) + &runner::strip_ansi(&t);
+                    // marque de fin coupée entre deux morceaux : attendre la suite
+                    if let Some(k) = t.rfind('\x1e') {
+                        let tail = &t[k..];
+                        let whole = t[..k].contains(END_MARK);
+                        if !whole && (END_MARK.starts_with(tail) || tail.starts_with(END_MARK)) && tail.len() < 64 {
+                            self.out_hold = t.split_off(k);
+                        }
+                    }
                     if let Some(pos) = t.find(END_MARK) {
                         let (before, rest) = t.split_at(pos);
                         self.out(before, OutKind::Normal);
@@ -988,7 +1090,9 @@ impl App {
                 self.out(&after, OutKind::Normal);
             }
         }
-                if let Some(code) = exit {
+        if let Some(code) = exit {
+            let hold = std::mem::take(&mut self.out_hold);
+            if !hold.is_empty() { self.out(&hold, OutKind::Normal); }
             let (msg, kind) = match code {
                 Some(0) => ("\n── Programme terminé (code 0) ──\n".to_string(), OutKind::Info),
                 Some(c) => (format!("\n── Programme terminé (code {c}) ──\n"), OutKind::Warn),
@@ -1096,7 +1200,7 @@ impl App {
             }
             Action::Delete(p) => self.dialog = Some(Dialog::Delete(p)),
             Action::Terminal(d) => {
-                self.terms[0].cd(&d);
+                if let Some(t) = self.terms.first_mut() { t.cd(&d); }
                 self.show_bottom = true;
                 self.bottom = Bottom::Terminal(0);
             }
@@ -1132,15 +1236,20 @@ impl App {
 
     /// Les onglets ouverts suivent un fichier ou dossier déplacé / renommé.
     fn retarget(&mut self, from: &Path, to: &Path) {
+        let moved = |p: &Path| p.strip_prefix(from).ok()
+            .map(|rest| if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) });
         for t in self.tabs.iter_mut() {
-            if let Some(d) = t.doc_mut() {
-                if let Some(p) = d.path.clone() {
-                    if let Ok(rest) = p.strip_prefix(from) {
-                        d.path = Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) });
-                    }
-                }
+            let Some(new) = t.path().and_then(moved) else { continue };
+            match &mut t.c {
+                Content::Doc(d) => d.moved_to(new),
+                Content::Pdf(v) => v.path = new,
+                Content::Image(v) => v.path = new,
             }
         }
+        // les points d'arrêt des fichiers fermés suivent aussi
+        let old = std::mem::take(&mut self.bp_store);
+        self.bp_store = old.into_iter().map(|(k, v)| (moved(Path::new(&k)).map(|p| p.to_string_lossy().to_string()).unwrap_or(k), v)).collect();
+        self.save_session();
     }
 
     // ------------------------------------------------------------------ terminaux
@@ -1186,7 +1295,7 @@ impl App {
             Bottom::Terminal(n) if n > 0 && n < self.terms.len() => {
                 let mut t = self.terms.remove(n);
                 t.kill();
-                if let Bottom::Terminal(k) = self.bottom { if k >= n { self.bottom = Bottom::Terminal(k.saturating_sub(1).min(self.terms.len() - 1)); } }
+                if let Bottom::Terminal(k) = self.bottom { if k >= n { self.bottom = Bottom::Terminal(k.saturating_sub(1).min(self.terms.len().saturating_sub(1))); } }
             }
             Bottom::Ssh(i, n) if n > 0 => {
                 let Some(s) = self.sessions.get_mut(i) else { return };
@@ -1194,7 +1303,7 @@ impl App {
                 let mut t = s.terms.remove(n);
                 t.kill();
                 let len = s.terms.len();
-                if let Bottom::Ssh(k, m) = self.bottom { if k == i && m >= n { self.bottom = Bottom::Ssh(i, m.saturating_sub(1).min(len - 1)); } }
+                if let Bottom::Ssh(k, m) = self.bottom { if k == i && m >= n { self.bottom = Bottom::Ssh(i, m.saturating_sub(1).min(len.saturating_sub(1))); } }
             }
             _ => {}
         }
@@ -1209,7 +1318,7 @@ impl App {
                 self.side = SideTab::Ssh;
                 return;
             }
-            self.sessions.remove(i);
+            self.disconnect(i);
         }
         // VPN du lab d'abord
         if !lab.vpn.is_empty() && password.is_none() {
@@ -1224,8 +1333,11 @@ impl App {
                     self.vpn_connect(v, Some(lab), false);
                     return;
                 }
-            } else if self.vpns.is_empty() && self.vpn_refreshed.is_none() {
-                self.refresh_vpns();
+            } else {
+                // liste des VPN pas encore lue : la connexion reprend dès qu'elle arrive
+                if self.vpn_refreshed.is_none() { self.refresh_vpns(); }
+                if self.vpn_list.is_some() { self.lab_waiting = Some(lab); return; }
+                self.say(format!("VPN « {} » introuvable : connexion directe à {}.", lab.vpn, lab.label()), self.p.yellow);
             }
         }
         let pw = password.or_else(|| crate::secrets::get(&lab.key()));
@@ -1249,6 +1361,7 @@ impl App {
     pub(crate) fn disconnect(&mut self, i: usize) {
         if i >= self.sessions.len() { return; }
         let mut s = self.sessions.remove(i);
+        self.forget_saves(&s.conn.lab.key());
         for t in s.terms.iter_mut() { t.kill(); }
         if let Bottom::Ssh(k, n) = self.bottom {
             if k == i { self.bottom = Bottom::Terminal(0); } else if k > i { self.bottom = Bottom::Ssh(k - 1, n); }
@@ -1263,9 +1376,9 @@ impl App {
                 events.push((i, r));
             }
         }
-        let mut refused: Option<usize> = None;
+        let mut refused: Vec<usize> = Vec::new();
         for (i, r) in events {
-            if refused == Some(i) { continue; }
+            if refused.contains(&i) { continue; }
             let Some(s) = self.sessions.get_mut(i) else { continue };
             let lab = s.conn.lab.clone();
             match r {
@@ -1286,7 +1399,7 @@ impl App {
                     if failed_auth {
                         // la session est retirée après la boucle (les numéros des autres restent valables)
                         crate::secrets::delete(&lab.key());
-                        refused = Some(i);
+                        refused.push(i);
                         self.dialog = Some(Dialog::Password { lab: lab.clone(), pw: String::new(), save: lab.save_password,
                             why: "Mot de passe refusé — réessaie.".into() });
                         continue;
@@ -1309,7 +1422,7 @@ impl App {
                             .map(|(kk, pp, _)| kk == &key && pp == &path).unwrap_or(false)) {
                             self.activate(k);
                         } else {
-                            self.add_tab(Content::Doc(Doc::from_remote(&key, &path, &lab.label(), text)));
+                            self.add_tab(Content::Doc(Doc::from_remote(&key, &path, &lab.label(), &text)));
                         }
                     }
                     Err(e) => self.say(format!("Ouverture de {path} impossible : {e}"), self.p.red),
@@ -1333,15 +1446,19 @@ impl App {
                     self.say(format!("Enregistré sur {} : {path}", lab.label()), self.p.green);
                 }
                 Resp::SaveFailed(path, e) => {
-                    self.pending_saves.remove(&(lab.key(), path.clone()));
+                    self.forget_saves(&lab.key());
                     self.dialog = Some(Dialog::Info("Enregistrement impossible".into(),
                         format!("{path} n'a pas pu être enregistré sur {} :\n{e}\n\nTes modifications sont toujours dans l'onglet.", lab.label())));
                 }
                 Resp::Error(e) => self.say(e, self.p.red),
-                Resp::Closed => { s.connected = false; }
+                Resp::Closed => { s.connected = false; self.forget_saves(&lab.key()); }
             }
         }
-        if let Some(i) = refused { self.disconnect(i); }
+        if !refused.is_empty() {
+            refused.sort_unstable();
+            refused.dedup();
+            for i in refused.into_iter().rev() { self.disconnect(i); }
+        }
         if let Some(rx) = &self.diag {
             if let Ok(msg) = rx.try_recv() {
                 self.diag = None;
@@ -1387,11 +1504,12 @@ impl App {
                     }
                     Err(e) => self.vpn_status = vpn::nm_error(&e),
                 }
+                if let Some(lab) = self.lab_waiting.take() { self.connect_lab(lab, None); }
             }
         }
         let done = self.vpn_job.as_ref().and_then(|(j, _, _)| j.rx.try_recv().ok());
         if let Some(r) = done {
-            let (job, lab, v) = self.vpn_job.take().unwrap();
+            let Some((job, lab, v)) = self.vpn_job.take() else { return };
             match r {
                 Ok(msg) => {
                     self.vpn_status = msg;
@@ -1470,7 +1588,7 @@ impl App {
                 }
             }
         }
-        if self.pkg_log.len() > 40_000 { self.pkg_log.drain(..20_000); }
+        if self.pkg_log.len() > 40_000 { let cut = (20_000..).find(|k| self.pkg_log.is_char_boundary(*k)).unwrap_or(0); self.pkg_log.drain(..cut); }
         if relist { self.pip_list(); }
     }
 
@@ -1553,7 +1671,7 @@ impl App {
             A::DuplicateLine => { if let Some(d) = self.cur_doc() { d.pending_duplicate = true; } }
             A::Run => self.start(false),
             A::Debug => { if stopped { self.dbg_cmd("continue"); } else { self.start(true); } }
-            A::Stop => self.stop(),
+            A::Stop => self.stop_program(),
             A::StepOver => { if stopped { self.dbg_cmd("next"); } }
             A::StepInto => { if stopped { self.dbg_cmd("step"); } }
             A::StepOut => { if stopped { self.dbg_cmd("return"); } }
@@ -1576,7 +1694,7 @@ impl App {
             }
             A::ZoomIn => self.zoom(1.0, ctx),
             A::ZoomOut => self.zoom(-1.0, ctx),
-            A::ZoomReset => { self.font_size = 14.67; }
+            A::ZoomReset => { self.font_size = 14.67; theme::apply(ctx, &self.p, self.font_size); }
             A::Libs => {
                 if self.module.is_some() {
                     self.libs_open = !self.libs_open;
@@ -1600,7 +1718,7 @@ impl App {
             if self.tabs[i].doc().is_none() { return; }
             let name = self.tabs[i].title();
             if let Some(f) = rfd::FileDialog::new().set_directory(&self.root).set_file_name(&name).save_file() {
-                if let Some(d) = self.tabs[i].doc_mut() { d.remote = None; d.untitled = 0; let r = d.save_as(f); self.report_save(r); }
+                if let Some(d) = self.tabs[i].doc_mut() { let r = d.save_as(f); self.report_save(r); }
             }
         }
     }
@@ -1613,6 +1731,7 @@ impl App {
     }
 
     fn toggle_breakpoint(&mut self, i: usize, line: usize) {
+        if i >= self.tabs.len() { return; }
         let Some(d) = self.tabs[i].doc_mut() else { return };
         let on = !d.breakpoints.remove(&line);
         if on { d.breakpoints.insert(line); }
@@ -1620,7 +1739,7 @@ impl App {
     }
 
     fn sync_breakpoint(&mut self, i: usize, line: usize) {
-        let Some(d) = self.tabs[i].doc() else { return };
+        let Some(d) = self.tabs.get(i).and_then(|t| t.doc()) else { return };
         let on = d.breakpoints.contains(&line);
         if let (Some(s), Some(p)) = (self.dbg.as_mut(), d.path.clone()) {
             s.set_break(&p, line, on);
@@ -1692,6 +1811,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        self.after_saves(&ctx);
+        // retour dans la fenêtre : les fichiers modifiés par un autre programme sont relus
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.window_focused {
+            for t in self.tabs.iter_mut() { if let Some(d) = t.doc_mut() { d.reload_if_changed(); } }
+        }
+        self.window_focused = focused;
         if self.pending_end.is_some() { ctx.request_repaint_after(Duration::from_millis(40)); }
         self.leader_input(&ctx);
         self.shortcuts(&ctx);
@@ -1806,7 +1932,10 @@ impl eframe::App for App {
             if let Content::Pdf(p) = &t.c { p.save_position(); }
         }
         self.save_session();
+        // programme distant : laisser à sa connexion le temps de l'arrêter sur la machine
+        let remote = self.running() && matches!(self.mode, Mode::Remote);
         self.stop();
+        if remote { std::thread::sleep(Duration::from_millis(700)); }
         for t in self.terms.iter_mut() { t.kill(); }
         self.repl_term.kill();
         for s in self.sessions.iter_mut() { for t in s.terms.iter_mut() { t.kill(); } }

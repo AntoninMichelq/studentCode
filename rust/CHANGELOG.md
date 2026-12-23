@@ -1,11 +1,22 @@
 # StudentCode en Rust — journal des versions
 
-## Prochaine version
+## À venir
 
-- **Statut d'activité Discord** (comme les extensions de VS Code) : si Discord est ouvert, il montre
-  automatiquement « SCode », le fichier modifié, son langage, le dossier et le temps écoulé.
-  Réglable dans Paramètres → Discord (désactiver, ou cacher le nom du fichier et du dossier).
-  Rien ne se passe si Discord n'est pas lancé ; SCode se reconnecte tout seul quand il l'est.
+- **Enregistrement** : les fichiers Windows (CRLF) et Latin-1 gardent leur format au lieu d'être
+  convertis ou abîmés. « Tout enregistrer et quitter » et « :wq » attendent la réussite (et la
+  confirmation de la machine pour un fichier distant) avant de fermer.
+- **SSH** : connexion possible aux serveurs stricts (« Mot de passe refusé » à tort), Entrée ne valide
+  plus un mot de passe vide, « Arrêter » arrête aussi le programme distant, liens vers des dossiers,
+  « ssh -p 2222 utilisateur@machine ». Le nettoyage à la connexion ne vise jamais cet ordinateur.
+- **Exécution** : la sortie s'affiche en direct, une boucle de « print » ne bloque plus l'interface,
+  arguments entre guillemets, message « Programme arrêté ».
+- **Points d'arrêt** : ils suivent les lignes ajoutées ou supprimées.
+- **Vim** : cw, « . » après une sélection, 10j, d1G, d$ sur une ligne vide, ci{, :s avec \/, :w!, E13…
+- **Terminal** : « Relancer » arrête l'ancien shell, F1 à F12 et Ctrl+flèches, Maj+Page préc./suiv.
+- **VPN et pip** : import d'un « lab (1).ovpn », erreurs reconnues dans toutes les langues, pip dans un
+  environnement virtuel choisi dans les Paramètres.
+- **Plantages** : PDF, images, polices et sessions abîmés, liens de dossiers en boucle, caractères
+  accentués dans la coloration, valeurs manquantes dans le débogueur.
 
 ## 2.1.1
 

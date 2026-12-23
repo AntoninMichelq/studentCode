@@ -110,7 +110,7 @@ impl Buf {
         }
         self.line_start(self.len())
     }
-    fn col(&self, i: usize) -> usize { i - self.line_start(i) }
+    fn col(&self, i: usize) -> usize { i.saturating_sub(self.line_start(i)) }
     fn first_non_blank(&self, i: usize) -> usize {
         let (s, e) = (self.line_start(i), self.line_end(i));
         (s..e).find(|&k| !matches!(self.t[k], ' ' | '\t')).unwrap_or(e)
@@ -121,7 +121,11 @@ impl Buf {
         let (s, e) = (self.line_start(self.cur), self.line_end(self.cur));
         if self.cur >= e && e > s { self.cur = e - 1; }
     }
-    fn get(&self, s: usize, e: usize) -> String { self.t[s.min(self.len())..e.min(self.len())].iter().collect() }
+    fn get(&self, s: usize, e: usize) -> String {
+        let (s, e) = (s.min(self.len()), e.min(self.len()));
+        if s >= e { return String::new(); }
+        self.t[s..e].iter().collect()
+    }
     fn delete(&mut self, s: usize, e: usize) -> String {
         let (s, e) = (s.min(self.len()), e.min(self.len()));
         if s >= e { return String::new(); }
@@ -184,7 +188,13 @@ pub struct Vim {
     replaying: bool,
     marks: HashMap<char, usize>,
     last_visual: Option<(usize, usize, Mode)>,
+    /// modification faite depuis une sélection : (mode, lignes, caractères de la dernière ligne), pour « . »
+    dot_visual: Option<(Mode, usize, usize)>,
+    rec_visual: Option<(Mode, usize, usize)>,
 }
+
+/// Compteur maximal : une touche restée appuyée sur un chiffre ne doit pas bloquer l'éditeur.
+const MAX_COUNT: usize = 99_999;
 
 impl Default for Vim {
     fn default() -> Self { Vim::new() }
@@ -194,7 +204,7 @@ impl Vim {
     pub fn new() -> Vim {
         Vim { mode: Mode::Normal, pending: Vec::new(), cmdline: None, msg: None, reg: (String::new(), false), want_col: None,
               last_find: None, last_search: None, rec: Vec::new(), last_change: Vec::new(), in_insert_rec: false,
-              replaying: false, marks: HashMap::new(), last_visual: None }
+              replaying: false, marks: HashMap::new(), last_visual: None, dot_visual: None, rec_visual: None }
     }
 
     /// Touches en attente, pour l'affichage (« 2d », « ci »…).
@@ -205,6 +215,27 @@ impl Vim {
     /// Une touche tapée en mode Insertion (le texte est écrit par l'éditeur) : gardée pour « . ».
     pub fn record_insert(&mut self, k: K) {
         if self.in_insert_rec { self.rec.push(k); }
+    }
+
+    /// Le curseur a été déplacé hors de Vim (souris) : j / k repartent de sa colonne.
+    pub fn cursor_moved(&mut self) { self.want_col = None; }
+
+    /// Taille de la sélection, pour la refaire avec « . ».
+    fn visual_shape(&self, b: &Buf) -> Option<(Mode, usize, usize)> {
+        if !matches!(self.mode, Mode::Visual | Mode::VisualLine) { return None; }
+        let (a, c) = (b.anchor.min(b.cur), b.anchor.max(b.cur));
+        let lines = b.line_of(c) - b.line_of(a) + 1;
+        Some((self.mode, lines, if lines == 1 { c - a } else { b.col(c) }))
+    }
+
+    /// Sélectionne à partir du curseur la même quantité de texte que la modification d'origine.
+    fn select_shape(&mut self, b: &mut Buf, (mode, lines, chars): (Mode, usize, usize)) {
+        b.anchor = b.cur;
+        let l = (b.line_of(b.cur) + lines - 1).min(b.lines() - 1);
+        let p = b.line_pos(l);
+        let from = if lines == 1 { b.cur } else { p };
+        b.cur = (from + chars).min(b.line_end(p).saturating_sub(1)).max(from);
+        self.mode = mode;
     }
 
     pub fn search_text(&self) -> Option<&str> { self.last_search.as_ref().map(|s| s.0.as_str()) }
@@ -228,6 +259,7 @@ impl Vim {
                     p => {
                         self.pending.clear();
                         let before = b.changed;
+                        let shape = self.visual_shape(b);
                         b.changed = false;
                         self.run(b, p, &mut out);
                         let changed = b.changed;
@@ -236,8 +268,10 @@ impl Vim {
                         if !self.replaying && !is_dot {
                             if self.mode == Mode::Insert && !self.in_insert_rec {
                                 self.in_insert_rec = true;
-                            } else if changed && self.mode == Mode::Normal && !self.in_insert_rec {
+                                self.rec_visual = shape;
+                            } else if changed && !self.in_insert_rec {
                                 self.last_change = self.rec.clone();
+                                self.dot_visual = shape;
                             }
                         }
                     }
@@ -250,11 +284,14 @@ impl Vim {
 
     fn insert_key(&mut self, b: &mut Buf, k: K, out: &mut Vec<Out>) {
         let _ = out;
+        self.want_col = None;
+        if self.in_insert_rec && !self.replaying && k != K::Esc { self.rec.push(k.clone()); }
         match k {
             K::Esc => {
                 if self.in_insert_rec && !self.replaying {
                     self.rec.push(K::Esc);
                     self.last_change = std::mem::take(&mut self.rec);
+                    self.dot_visual = self.rec_visual.take();
                 }
                 self.in_insert_rec = false;
                 self.mode = Mode::Normal;
@@ -291,9 +328,10 @@ impl Vim {
                         let fwd = head == "/";
                         let q = if rest.is_empty() { self.last_search.as_ref().map(|s| s.0.clone()).unwrap_or_default() } else { rest.to_string() };
                         if q.is_empty() { return; }
-                        self.last_search = Some((q.clone(), fwd));
+                        let s = (q.clone(), fwd);
+                        self.last_search = Some(s.clone());
                         out.push(Out::Highlight(Some(q)));
-                        if let Some(p) = search(b, b.cur, &self.last_search.clone().unwrap(), false) { b.cur = p; } else { self.not_found(); }
+                        if let Some(p) = search(b, b.cur, &s, false) { b.cur = p; } else { self.not_found(); }
                     }
                     _ => self.ex(b, rest.trim(), out),
                 }
@@ -318,12 +356,11 @@ impl Vim {
         // :s/a/b/g, :%s/a/b/g, :'<,'>s/a/b/g
         let (range, rest) = if let Some(r) = cmd.strip_prefix('%') { ("%", r) }
             else if let Some(r) = cmd.strip_prefix("'<,'>") { ("v", r) } else { ("", cmd) };
-        if let Some(sub) = rest.strip_prefix("s").or_else(|| rest.strip_prefix("substitute")) {
+        if let Some(sub) = rest.strip_prefix("substitute").or_else(|| rest.strip_prefix("s")) {
             if let Some(sep) = sub.chars().next().filter(|c| !c.is_alphanumeric() && *c != ' ') {
-                let parts: Vec<&str> = sub[sep.len_utf8()..].split(sep).collect();
-                let pat = parts.first().copied().unwrap_or("");
-                let rep = parts.get(1).copied().unwrap_or("");
-                let flags = parts.get(2).copied().unwrap_or("");
+                let parts = split_sep(&sub[sep.len_utf8()..], sep);
+                let part = |k: usize| parts.get(k).map(|s| s.as_str()).unwrap_or("");
+                let (pat, rep, flags) = (part(0), part(1), part(2));
                 let pat = if pat.is_empty() { self.last_search.as_ref().map(|s| s.0.clone()).unwrap_or_default() } else { pat.to_string() };
                 if pat.is_empty() { return; }
                 let (l1, l2) = match range {
@@ -375,7 +412,7 @@ impl Vim {
         match p {
             P::Motion(n, m) => {
                 if let Some((to, _)) = self.motion(b, &m, n, None) {
-                    if !matches!(m, M::Up | M::Down | M::HalfDown | M::HalfUp) { self.want_col = None; }
+                    if !matches!(m, M::Up | M::Down | M::HalfDown | M::HalfUp | M::LineEnd) { self.want_col = None; }
                     b.cur = to;
                     if !visual { b.clamp_normal(); }
                 }
@@ -390,8 +427,12 @@ impl Vim {
                     self.target_range(b, &op, n, target)
                 };
                 if let Some((s, e, lw)) = range { self.operate(b, &op, s, e, lw, out); }
+                self.want_col = None;
             }
-            P::Cmd(n, c, arg) => self.command(b, n, &c, arg, out),
+            P::Cmd(n, c, arg) => {
+                if c != "^d" && c != "^u" { self.want_col = None; }
+                self.command(b, n, &c, arg, out);
+            }
             _ => {}
         }
     }
@@ -401,15 +442,27 @@ impl Vim {
         match t {
             Target::Line(n) => {
                 let l = b.line_of(b.cur);
-                let last = (l + n - 1).min(b.lines() - 1);
+                let last = l.saturating_add(n).saturating_sub(1).min(b.lines() - 1);
                 let s = b.line_pos(l);
                 let e = b.line_end(b.line_pos(last));
                 Some((s, (e + 1).min(b.len()).max(e), true))
             }
-            Target::Obj(inner, c) => text_object(b, inner, c, n),
+            Target::Obj(inner, c) => {
+                let (s, e, lw) = text_object(b, inner, c, n)?;
+                // « ci{ » sur plusieurs lignes : l'accolade fermante reste sur sa ligne, l'indentation est gardée
+                if op == "c" && inner && !lw && "(){}[]<>bB".contains(c) && e > s && b.t[e - 1] == '\n' {
+                    let e = e - 1;
+                    return Some((b.first_non_blank(s).min(e), e, false));
+                }
+                Some((s, e, lw))
+            }
             Target::M(n, m) => {
                 // « cw » change jusqu'à la fin du mot (comme Vim)
-                let m = if op == "c" { match m { M::Word(big) if b.t.get(b.cur).map(|c| !c.is_whitespace()).unwrap_or(false) => M::End(big), x => x } } else { m };
+                if let (true, M::Word(big)) = (op == "c", &m) {
+                    if b.t.get(b.cur).map(|c| !c.is_whitespace()).unwrap_or(false) {
+                        return Some((b.cur, (word_end(b, b.cur, *big, n, true) + 1).min(b.len()), false));
+                    }
+                }
                 let (to, kind) = self.motion(b, &m, n, Some(op))?;
                 let from = b.cur;
                 match kind {
@@ -421,9 +474,9 @@ impl Vim {
                     Kind::Incl => { let (a, c) = (from.min(to), from.max(to)); Some((a, (c + 1).min(b.len()), false)) }
                     Kind::Excl => {
                         let (a, mut c) = (from.min(to), from.max(to));
-                        // « dw » sur le dernier mot d'une ligne ne prend pas la ligne suivante
-                        if matches!(m, M::Word(_)) && b.line_of(c) > b.line_of(a) {
-                            c = b.line_end(a).max(a);
+                        // « dw » sur le dernier mot d'une ligne ne prend pas le saut de ligne
+                        if matches!(m, M::Word(_)) && b.line_of(c) > b.line_of(a) && c <= b.first_non_blank(c) {
+                            c = b.line_end(b.line_pos(b.line_of(c) - 1)).max(a);
                         }
                         Some((a, c, false))
                     }
@@ -548,14 +601,14 @@ impl Vim {
             }
             "x" | "X" | "s" | "Del" => {
                 if visual { return self.op_visual(b, if c == "s" { "c" } else { "d" }, out); }
-                let (s, e) = if c == "X" { (b.cur.saturating_sub(n).max(line_s), b.cur) } else { (b.cur, (b.cur + n).min(line_e)) };
+                let (s, e) = if c == "X" { (b.cur.saturating_sub(n).max(line_s), b.cur) } else { (b.cur, b.cur.saturating_add(n).min(line_e)) };
                 if s < e { let t = b.delete(s, e); self.yank(t, false, out); b.cur = s; }
                 if c == "s" { self.mode = Mode::Insert; }
             }
             "S" => { self.mode = Mode::Normal; let t = Target::Line(n); if let Some((s, e, lw)) = self.target_range(b, "c", n, t) { self.operate(b, "c", s, e, lw, out); } }
             "D" | "C" => {
                 if visual { return self.op_visual(b, if c == "D" { "d" } else { "c" }, out); }
-                let e = if n > 1 { b.line_end(b.line_pos((b.line_of(b.cur) + n - 1).min(b.lines() - 1))) } else { line_e };
+                let e = if n > 1 { b.line_end(b.line_pos(b.line_of(b.cur).saturating_add(n).saturating_sub(1).min(b.lines() - 1))) } else { line_e };
                 let t = b.delete(b.cur, e);
                 self.yank(t, false, out);
                 if c == "C" { self.mode = Mode::Insert; }
@@ -572,21 +625,21 @@ impl Vim {
                 let Some(ch) = arg else { return };
                 if visual {
                     let (s, e, _) = self.visual_range(b);
-                    for k in s..e { if b.t[k] != '\n' { b.t[k] = ch; } }
+                    for k in s..e { if k < b.t.len() && b.t[k] != '\n' { b.t[k] = ch; } }
                     b.changed = true;
                     self.leave_visual(b);
                     b.cur = s;
                     return;
                 }
-                if b.cur + n <= line_e {
+                if b.cur.saturating_add(n) <= line_e {
                     let rep: String = std::iter::repeat(ch).take(n).collect();
-                    b.delete(b.cur, b.cur + n);
-                    if ch == '\n' { b.insert(b.cur, "\n"); b.cur += 1; } else { b.insert(b.cur, &rep); b.cur += n - 1; }
+                    b.delete(b.cur, b.cur.saturating_add(n));
+                    if ch == '\n' { b.insert(b.cur, "\n"); b.cur += 1; } else { b.insert(b.cur, &rep); b.cur += n.saturating_sub(1); }
                 }
             }
             "J" | "gJ" => {
                 let (s0, e0) = if visual { let (s, e, _) = self.visual_range(b); self.leave_visual(b); (b.line_of(s), b.line_of(e.saturating_sub(1)).max(b.line_of(s) + 1)) }
-                    else { (b.line_of(b.cur), b.line_of(b.cur) + n.max(2) - 1) };
+                    else { (b.line_of(b.cur), b.line_of(b.cur).saturating_add(n.max(2)).saturating_sub(1)) };
                 for _ in s0..e0.min(b.lines() - 1) {
                     let e = b.line_end(b.line_pos(s0));
                     if e >= b.len() { break; }
@@ -600,7 +653,7 @@ impl Vim {
             }
             "~" => {
                 if visual { return self.op_visual(b, "g~", out); }
-                let e = (b.cur + n).min(line_e);
+                let e = b.cur.saturating_add(n).min(line_e);
                 let t: String = b.get(b.cur, e).chars().map(|c| if c.is_uppercase() { c.to_lowercase().collect::<String>() } else { c.to_uppercase().collect() }).collect();
                 if b.cur < e { b.delete(b.cur, e); b.insert(b.cur, &t); }
                 b.cur = e.min(line_e);
@@ -625,6 +678,7 @@ impl Vim {
                     self.reg = (old, vlw);
                     return;
                 }
+                let n = n.min((20_000_000 / text.len()).max(1));
                 let t: String = text.repeat(n);
                 if lw {
                     let at = if c == "p" { (line_e + 1).min(b.len()) } else { line_s };
@@ -634,21 +688,25 @@ impl Vim {
                 } else {
                     let at = if c == "p" && b.cur < line_e { b.cur + 1 } else { b.cur };
                     b.insert(at, &t);
-                    b.cur = at + t.chars().count() - 1;
+                    b.cur = (at + t.chars().count()).saturating_sub(1);
                 }
             }
             "u" => out.push(Out::Undo(n)),
             "^r" => out.push(Out::Redo(n)),
             "." => {
+                if self.replaying { return; }
                 let keys = self.last_change.clone();
                 if keys.is_empty() { return; }
+                if visual { self.leave_visual(b); }
                 self.replaying = true;
                 for _ in 0..n.max(1) {
+                    if let Some(shape) = self.dot_visual { self.select_shape(b, shape); }
                     for k in keys.iter().cloned() {
                         let o = self.key(b, k);
                         out.extend(o.into_iter().filter(|o| matches!(o, Out::Copy(_))));
                     }
                     if self.mode == Mode::Insert { let _ = self.key(b, K::Esc); }
+                    if self.mode != Mode::Normal { b.cur = b.first_non_blank(b.anchor.min(b.cur)); self.mode = Mode::Normal; }
                 }
                 self.replaying = false;
             }
@@ -665,7 +723,7 @@ impl Vim {
             "zz" | "zt" | "zb" => out.push(Out::Scroll(c.chars().nth(1).unwrap_or('z'))),
             "ZZ" => out.push(Out::Cmd("x".into())),
             "ZQ" => out.push(Out::Cmd("q!".into())),
-            "gcc" => { let l = b.line_of(b.cur); toggle_comment(b, l, (l + n - 1).min(b.lines() - 1)); b.cur = b.first_non_blank(b.line_pos(l)); }
+            "gcc" => { let l = b.line_of(b.cur); toggle_comment(b, l, l.saturating_add(n).saturating_sub(1).min(b.lines() - 1)); b.cur = b.first_non_blank(b.line_pos(l)); }
             "gc_v" => self.op_visual(b, "gc", out),
             "a-j" | "a-k" => {
                 // Alt+j / Alt+k : déplacer la ligne (ou les lignes sélectionnées), comme LazyVim
@@ -677,6 +735,7 @@ impl Vim {
                 let (al, cl) = (b.line_of(b.anchor), b.line_of(b.cur));
                 let s = b.line_pos(l1);
                 let e = b.line_end(b.line_pos(l2));
+                if down && e >= b.len() { return; }
                 let block = b.get(s, e);
                 if down {
                     let ne = b.line_end(e + 1);
@@ -690,16 +749,16 @@ impl Vim {
                     b.insert(ps, &format!("{block}\n{prev}"));
                 }
                 let d: isize = if down { 1 } else { -1 };
-                let put = |b: &Buf, l: usize, c: usize| { let p = b.line_pos(l); (p + c).min(b.line_end(p)) };
-                b.cur = put(b, (cl as isize + d) as usize, col);
-                b.anchor = put(b, (al as isize + d) as usize, acol);
+                let put = |b: &Buf, l: usize, c: usize| { let p = b.line_pos(l); p.saturating_add(c).min(b.line_end(p)) };
+                b.cur = put(b, cl.saturating_add_signed(d), col);
+                b.anchor = put(b, al.saturating_add_signed(d), acol);
             }
             ">_v" | "<_v" => {
                 let (s, e, _) = self.visual_range(b);
                 let op = &c[..1];
+                // LazyVim garde la sélection après > et < (lignes relevées avant : le texte change de longueur)
+                let (l1, l2) = (b.line_of(s), b.line_of(e.saturating_sub(1).max(s)));
                 self.operate(b, op, s, e, true, out);
-                // LazyVim garde la sélection après > et <
-                let (l1, l2) = (b.line_of(s.min(b.len())), b.line_of(e.saturating_sub(1).max(s).min(b.len())));
                 b.anchor = b.line_pos(l1);
                 b.cur = b.line_end(b.line_pos(l2)).saturating_sub(1).max(b.line_pos(l2));
                 if self.mode == Mode::Visual { self.mode = Mode::VisualLine; }
@@ -708,9 +767,10 @@ impl Vim {
                 let half = (b.page / 2).max(1);
                 let l = b.line_of(b.cur);
                 let col = self.want_col.unwrap_or(b.col(b.cur));
-                let nl = if c == "^d" { (l + half).min(b.lines() - 1) } else { l.saturating_sub(half) };
+                let nl = if c == "^d" { l.saturating_add(half).min(b.lines() - 1) } else { l.saturating_sub(half) };
                 let p = b.line_pos(nl);
-                b.cur = (p + col).min(b.line_end(p));
+                self.want_col = Some(col);
+                b.cur = p.saturating_add(col).min(b.line_end(p));
                 out.push(Out::Scroll('z'));
             }
             o if o.starts_with("obj") => {
@@ -719,7 +779,7 @@ impl Vim {
                 if let Some((s, e, lw)) = text_object(b, inner, oc, n) {
                     b.anchor = s;
                     b.cur = e.saturating_sub(1).max(s);
-                    if lw { self.mode = Mode::VisualLine; }
+                    self.mode = if lw { Mode::VisualLine } else { Mode::Visual };
                 }
             }
             _ => {}
@@ -741,17 +801,18 @@ impl Vim {
             M::Left => (cur.saturating_sub(n).max(ls), Kind::Excl),
             M::Right => {
                 let lim = if op.is_some() || self.mode != Mode::Normal { le } else { le.saturating_sub(1).max(ls) };
-                ((cur + n).min(lim), Kind::Excl)
+                (cur.saturating_add(n).min(lim), Kind::Excl)
             }
             M::Up | M::Down => {
                 let l = b.line_of(cur);
-                let nl = if *m == M::Down { l + n } else { l.checked_sub(n)? };
-                if nl >= b.lines() { if op.is_some() { return None; } return Some((cur, Kind::Line)); }
+                // moins de lignes que demandé : on va à la première / dernière, comme Vim
+                let nl = if *m == M::Down { (l + n).min(b.lines() - 1) } else { l.saturating_sub(n) };
+                if nl == l { if op.is_some() { return None; } return Some((cur, Kind::Line)); }
                 let col = *self.want_col.get_or_insert(cur - ls);
                 let p = b.line_pos(nl);
                 let e = b.line_end(p);
                 let maxc = if self.mode == Mode::Normal && e > p { e - 1 } else { e };
-                ((p + col).min(maxc), Kind::Line)
+                (p.saturating_add(col).min(maxc), Kind::Line)
             }
             M::Word(big) => {
                 let mut p = cur;
@@ -776,22 +837,15 @@ impl Vim {
                 }
                 (p, Kind::Excl)
             }
-            M::End(big) => {
-                let mut p = cur;
-                for _ in 0..n {
-                    p += 1;
-                    while p < b.len() && cls(b.t[p], *big) == 0 { p += 1; }
-                    if p >= b.len() { p = b.len().saturating_sub(1); break; }
-                    let c0 = cls(b.t[p], *big);
-                    while p + 1 < b.len() && cls(b.t[p + 1], *big) == c0 { p += 1; }
-                }
-                (p, Kind::Incl)
-            }
+            M::End(big) => (word_end(b, cur, *big, n, false), Kind::Incl),
             M::BackEnd(big) => {
+                if b.len() == 0 { return Some((0, Kind::Incl)); }
                 let mut p = cur;
                 for _ in 0..n {
                     if p == 0 { break; }
-                    let c0 = cls(b.t[p], *big);
+                    let p0 = p.min(b.len() - 1);
+                    let c0 = cls(b.t[p0], *big);
+                    p = p0;
                     while p > 0 && cls(b.t[p], *big) == c0 && c0 != 0 { p -= 1; }
                     while p > 0 && cls(b.t[p], *big) == 0 { p -= 1; }
                 }
@@ -800,10 +854,11 @@ impl Vim {
             M::LineStart => (ls, Kind::Excl),
             M::FirstNonBlank => (b.first_non_blank(cur), Kind::Excl),
             M::LineEnd => {
-                let l = b.line_of(cur) + n - 1;
+                let l = b.line_of(cur).saturating_add(n).saturating_sub(1);
                 let p = b.line_pos(l.min(b.lines() - 1));
                 let e = b.line_end(p);
                 self.want_col = Some(usize::MAX);
+                if op.is_some() && e == p { return Some((e, Kind::Excl)); } // ligne vide : rien à prendre
                 (if op.is_none() && self.mode == Mode::Normal && e > p { e - 1 } else if op.is_some() { e.saturating_sub(1).max(p) } else { e }, Kind::Incl)
             }
             M::Goto(line) => {
@@ -858,7 +913,7 @@ impl Vim {
                 if *lw { (b.first_non_blank(p), Kind::Line) } else { (p, Kind::Excl) }
             }
             M::CurLine => {
-                let l = (b.line_of(cur) + n - 1).min(b.lines() - 1);
+                let l = b.line_of(cur).saturating_add(n).saturating_sub(1).min(b.lines() - 1);
                 (b.first_non_blank(b.line_pos(l)), Kind::Line)
             }
         };
@@ -878,7 +933,7 @@ fn parse(keys: &[K], visual: bool) -> P {
     let mut count = 0usize;
     let mut has_count = false;
     while let Some(c) = ch(i) {
-        if c.is_ascii_digit() && (c != '0' || has_count) { count = count * 10 + c.to_digit(10).unwrap_or(0) as usize; has_count = true; i += 1; } else { break; }
+        if c.is_ascii_digit() && (c != '0' || has_count) { count = (count * 10 + c.to_digit(10).unwrap_or(0) as usize).min(MAX_COUNT); has_count = true; i += 1; } else { break; }
     }
     let n = if has_count { count.max(1) } else { 1 };
     let Some(k) = keys.get(i) else { return P::More };
@@ -907,13 +962,13 @@ fn parse(keys: &[K], visual: bool) -> P {
     }
     let c = ch(i).unwrap_or('\0');
     // un mouvement seul (aussi la cible d'un opérateur)
-    let motion = |j: usize, n: usize| -> Result<Option<M>, ()> {
+    let motion = |j: usize, n: usize, counted: bool| -> Result<Option<M>, ()> {
         let Some(c) = ch(j) else { return if keys.get(j).is_none() { Err(()) } else { Ok(None) } };
         Ok(Some(match c {
             'h' => M::Left, 'l' | ' ' => M::Right, 'j' => M::Down, 'k' => M::Up,
             'w' => M::Word(false), 'W' => M::Word(true), 'b' => M::Back(false), 'B' => M::Back(true),
             'e' => M::End(false), 'E' => M::End(true), '0' => M::LineStart, '^' => M::FirstNonBlank, '_' => M::CurLine,
-            '$' => M::LineEnd, 'G' => M::Goto(if has_count || n > 1 { Some(n) } else { None }),
+            '$' => M::LineEnd, 'G' => M::Goto(if counted { Some(n) } else { None }),
             '%' => M::Match, '}' => M::ParaF, '{' => M::ParaB, 'n' => M::Search(false), 'N' => M::Search(true),
             '*' => M::Star(true), '#' => M::Star(false), ';' => M::RepeatFind(false), ',' => M::RepeatFind(true),
             'f' | 'F' | 't' | 'T' => match ch(j + 1) { Some(x) => M::Find(c, x), None => return if keys.get(j + 1).is_none() { Err(()) } else { Ok(None) } },
@@ -941,8 +996,8 @@ fn parse(keys: &[K], visual: bool) -> P {
         let mut j2 = j;
         let mut n2 = 0usize;
         let mut has2 = false;
-        while let Some(d) = ch(j2) { if d.is_ascii_digit() && (d != '0' || has2) { n2 = n2 * 10 + d.to_digit(10).unwrap_or(0) as usize; has2 = true; j2 += 1; } else { break; } }
-        let total = n * if has2 { n2.max(1) } else { 1 };
+        while let Some(d) = ch(j2) { if d.is_ascii_digit() && (d != '0' || has2) { n2 = (n2 * 10 + d.to_digit(10).unwrap_or(0) as usize).min(MAX_COUNT); has2 = true; j2 += 1; } else { break; } }
+        let total = (n * if has2 { n2.max(1) } else { 1 }).min(MAX_COUNT);
         let Some(t) = ch(j2) else { return if keys.get(j2).is_none() { P::More } else { P::Bad } };
         // doublé : dd, cc, yy, >>, <<, gcc, guu…
         let last = op.chars().last().unwrap_or(' ');
@@ -953,7 +1008,7 @@ fn parse(keys: &[K], visual: bool) -> P {
         if t == 'i' || t == 'a' {
             return match ch(j2 + 1) { Some(o) => P::Op(total, op.into(), Target::Obj(t == 'i', o)), None => if keys.get(j2 + 1).is_none() { P::More } else { P::Bad } };
         }
-        return match motion(j2, total) {
+        return match motion(j2, total, has_count || has2) {
             Err(()) => P::More,
             Ok(Some(m)) => P::Op(1, op.into(), Target::M(total, m)),
             Ok(None) => P::Bad,
@@ -963,7 +1018,7 @@ fn parse(keys: &[K], visual: bool) -> P {
     if visual && (c == 'i' || c == 'a') {
         return match ch(i + 1) { Some(o) => P::Cmd(n, format!("obj{c}{o}"), None), None => P::More };
     }
-    match motion(i, n) {
+    match motion(i, n, has_count) {
         Err(()) => return P::More,
         Ok(Some(m)) => return P::Motion(n, m),
         Ok(None) => {}
@@ -992,13 +1047,39 @@ fn parse(keys: &[K], visual: bool) -> P {
 
 
 // ---------------------------------------------------------------------- outils
+/// Fin du n-ième mot. `here` : le mot sous le curseur compte même si on est déjà sur sa dernière
+/// lettre (« cw »), alors que « e » passe au mot suivant.
+fn word_end(b: &Buf, cur: usize, big: bool, n: usize, here: bool) -> usize {
+    let mut p = cur;
+    for k in 0..n {
+        if !(here && k == 0) { p += 1; }
+        while p < b.len() && cls(b.t[p], big) == 0 { p += 1; }
+        if p >= b.len() { return b.len().saturating_sub(1); }
+        let c0 = cls(b.t[p], big);
+        while p + 1 < b.len() && cls(b.t[p + 1], big) == c0 { p += 1; }
+    }
+    p
+}
+
+/// Découpe « a/b/g » sur le séparateur ; « \/ » est un séparateur à garder tel quel.
+fn split_sep(s: &str, sep: char) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' && it.peek() == Some(&sep) { it.next(); out.last_mut().unwrap().push(sep); }
+        else if c == sep { out.push(String::new()); }
+        else { out.last_mut().unwrap().push(c); }
+    }
+    out
+}
+
 fn find_char(b: &Buf, cur: usize, kind: char, ch: char, n: usize, repeat: bool) -> Option<(usize, Kind)> {
     let (ls, le) = (b.line_start(cur), b.line_end(cur));
     let mut p = cur;
     for k in 0..n {
         match kind {
             'f' | 't' => {
-                let start = if kind == 't' && (repeat || k > 0) { p + 2 } else { p + 1 };
+                let start = if kind == 't' && (repeat || k > 0) { p.saturating_add(2) } else { p.saturating_add(1) };
                 let q = (start..le).find(|&x| b.t[x] == ch)?;
                 p = if kind == 't' { q - 1 } else { q };
             }
@@ -1091,6 +1172,7 @@ fn text_object(b: &Buf, inner: bool, c: char, n: usize) -> Option<(usize, usize,
             Some((s, e, false))
         }
         '(' | ')' | 'b' | '{' | '}' | 'B' | '[' | ']' | '<' | '>' => {
+            if b.len() == 0 { return None; }
             let (o, cl) = match c { '(' | ')' | 'b' => ('(', ')'), '{' | '}' | 'B' => ('{', '}'), '[' | ']' => ('[', ']'), _ => ('<', '>') };
             // ouvrante qui contient le curseur
             let mut depth = 0i32;
@@ -1156,20 +1238,21 @@ fn toggle_comment(b: &mut Buf, l1: usize, l2: usize) {
     let lines: Vec<(usize, usize)> = (l1..=l2).map(|l| { let p = b.line_pos(l); (p, b.line_end(p)) }).collect();
     let texts: Vec<String> = lines.iter().map(|(s, e)| b.get(*s, *e)).collect();
     let all = texts.iter().filter(|t| !t.trim().is_empty()).all(|t| t.trim_start().starts_with(mark.as_str()));
-    let min_ind = texts.iter().filter(|t| !t.trim().is_empty()).map(|t| t.len() - t.trim_start().len()).min().unwrap_or(0);
+    let min_ind = texts.iter().filter(|t| !t.trim().is_empty()).map(|t| t.len() - t.trim_start_matches([' ', '\t']).len()).min().unwrap_or(0);
     for (k, (s, e)) in lines.iter().enumerate().rev() {
         let t = &texts[k];
         if t.trim().is_empty() { continue; }
         let new = if all {
             let ind = t.len() - t.trim_start().len();
-            let rest = &t[ind + mark.len()..];
+            let base = t.get(ind..).unwrap_or("");
+            let rest = base.strip_prefix(mark.as_str()).unwrap_or(base);
             let rest = rest.strip_prefix(' ').unwrap_or(rest);
             let rest = if close.is_empty() { rest.to_string() } else { rest.trim_end().strip_suffix(close.as_str()).unwrap_or(rest).trim_end().to_string() };
             format!("{}{}", &t[..ind], rest)
         } else if close.is_empty() {
-            format!("{}{} {}", &t[..min_ind], mark, &t[min_ind..])
+            format!("{}{} {}", &t[..min_ind], mark, t.get(min_ind..).unwrap_or(""))
         } else {
-            format!("{}{} {} {}", &t[..min_ind], mark, &t[min_ind..], close)
+            format!("{}{} {} {}", &t[..min_ind], mark, t.get(min_ind..).unwrap_or(""), close)
         };
         if new != *t { b.delete(*s, *e); b.insert(*s, &new); }
     }
@@ -1293,8 +1376,78 @@ mod tests {
     }
 
     #[test]
+    fn change_word_like_vim() {
+        // « cw » sur un mot d'une lettre (ou sa dernière lettre) ne prend pas le mot suivant
+        assert_eq!(run("x = 1", 0, "cwy<esc>").0, "y = 1");
+        assert_eq!(run("ab cd", 1, "cwZ<esc>").0, "aZ cd");
+        assert_eq!(run("a b c", 0, "c2wZ<esc>").0, "Z c");
+        assert_eq!(run("a b\nc d", 0, "d3w").0, "d");
+    }
+
+    #[test]
+    fn dot_after_visual() {
+        // « . » refait la modification sur la même quantité de texte
+        assert_eq!(run("abcdef", 0, "vld.").0, "ef");
+        assert_eq!(run("1\n2\n3\n4\n5", 0, "Vjd.").0, "5");
+        assert_eq!(run("abcdef", 0, "vlcX<esc>l.").0, "XXef");
+        assert_eq!(run("a\nb", 0, "V><esc>j.").0, "    a\n    b");
+    }
+
+    #[test]
+    fn counts_and_columns() {
+        // 10j va à la dernière ligne s'il y en a moins ; un compteur énorme ne plante pas
+        assert_eq!(run("a\nb\nc", 0, "10j").1, 4);
+        assert_eq!(run("a\nb\nc", 4, "10k").1, 0);
+        assert_eq!(run("a", 0, "99999999999999999999999j").1, 0);
+        assert_eq!(run("abc", 0, "x99999999999999999999x").0, "");
+        // $ puis j reste en fin de ligne
+        assert_eq!(run("ab\nabcdef", 0, "$j").1, 8);
+        // la colonne voulue suit une modification
+        assert_eq!(run("abcdef\nabcdef", 0, "jlllxk").1, 3);
+        // d1G efface jusqu'au début, pas jusqu'à la fin
+        assert_eq!(run("a\nb\nc", 2, "d1G").0, "c");
+    }
+
+    #[test]
+    fn empty_line_and_blocks() {
+        // d$ sur une ligne vide ne la colle pas à la suivante
+        assert_eq!(run("a\n\nb", 2, "d$").0, "a\n\nb");
+        // ci{ sur plusieurs lignes laisse une ligne vide entre les accolades
+        assert_eq!(run("f {\n    a;\n}", 8, "ci{b;<esc>").0, "f {\n    b;\n}");
+        assert_eq!(run("f {\n    a;\n}", 8, "di{").0, "f {\n}");
+        // la sélection couvre encore toutes les lignes après >
+        assert_eq!(run("a\nb\nc", 0, "Vj>>").0, "        a\n        b\nc");
+    }
+
+    #[test]
+    fn comment_with_nbsp_and_ex() {
+        assert_eq!(run(" a\n\u{a0}b", 0, "Vjgc").0, "#  a\n# \u{a0}b");
+        assert_eq!(run("a/b", 0, ":s/a\\/b/c\\/d/<cr>").0, "c/d");
+        assert_eq!(run("a a", 0, ":substitute/a/x/<cr>").0, "x a");
+    }
+
+    #[test]
     fn alt_move_lines() {
         assert_eq!(run("a\nb\nc", 0, "<a-j>").0, "b\na\nc");
         assert_eq!(run("a\nb\nc", 4, "<a-k>").0, "a\nc\nb");
+    }
+
+    #[test]
+    fn no_panic_on_edge_cases() {
+        // « ge » avec le curseur après le dernier caractère (fin du tampon)
+        assert_eq!(run("abc\n", 4, "ge").1, 2);
+        // objet de texte sur un tampon vide
+        let (t, c, _) = run("", 0, "ci(");
+        assert_eq!((t.as_str(), c), ("", 0));
+        // « $ » puis « j » : want_col == usize::MAX ne doit pas déborder
+        assert_eq!(run("ab\ncd\nef", 0, "$j").1, 4);
+        // commentaire avec une indentation Unicode (espace cadratin) sur une autre ligne
+        assert_eq!(run(" a\n\u{2003}b", 0, "gcj").0, "#  a\n# \u{2003}b");
+    }
+
+    #[test]
+    fn ex_substitute_long_name() {
+        assert_eq!(run("a x a", 0, ":substitute/a/b/<cr>").0, "b x a");
+        assert_eq!(run("a x a", 0, ":s/a/b/g<cr>").0, "b x b");
     }
 }

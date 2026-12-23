@@ -68,7 +68,9 @@ def load_opts():
 def vpn_opts(uuid):
     """Réglages d'un VPN : `split` (ne faire passer par le VPN que le réseau du lab),
     `routes` (réseaux ajoutés à la main), `hosts` (machines des labs SSH liés)."""
-    o = load_opts().get(uuid, {})
+    o = load_opts().get(uuid)
+    if not isinstance(o, dict):
+        o = {}
     return {"split": o.get("split", True), "routes": o.get("routes", ""), "hosts": o.get("hosts", [])}
 
 
@@ -429,7 +431,7 @@ class VpnPanel(QWidget):
 
         def fail(msg):
             self.set_busy(False)
-            self.set_status("Échec : " + msg.splitlines()[0], RED)
+            self.set_status("Échec : " + (msg.splitlines() or [""])[0], RED)
             self.refresh()
             if err:
                 err(msg)
@@ -740,6 +742,8 @@ class WinVpnPanel(QWidget):
     # --------------------------------------------------------- connexion
     def gui_command(self, action, name):
         """Envoie un ordre à OpenVPN GUI (le lance s'il ne tourne pas encore)."""
+        if not self.gui:
+            return
         if action == "connect":
             QSettings("StudentCode", "StudentCode").setValue("win_vpn_last", name)
             running = QProcess.execute("cmd", ["/c", "tasklist /FI \"IMAGENAME eq openvpn-gui.exe\" | find /I \"openvpn-gui\""]) == 0

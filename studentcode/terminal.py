@@ -600,6 +600,8 @@ class PosixShell:
         return self.fd is not None
 
     def read(self, *_):
+        if self.fd is None:
+            return
         try:
             data = os.read(self.fd, 65536)
         except OSError:
@@ -609,6 +611,8 @@ class PosixShell:
         self.owner.term.feed(data)
 
     def write(self, data):
+        if self.fd is None:
+            raise OSError("terminal fermé")
         os.write(self.fd, data)
 
     def resize(self, cols, rows):
@@ -678,6 +682,8 @@ class WindowsShell:
         return self.proc is not None
 
     def write(self, data):
+        if self.proc is None:
+            raise OSError("terminal fermé")
         self.proc.write(data.decode("utf-8", "replace"))
 
     def resize(self, cols, rows):
@@ -748,12 +754,14 @@ class LocalTerminal(QWidget):
         if self.shell is not None:
             self.shell.close()
         self.shell = None
-        self.term.say("\n[shell terminé — appuie sur Entrée pour en relancer un]")
+        if self.term is not None:
+            self.term.say("\n[shell terminé — appuie sur Entrée pour en relancer un]")
 
     def write(self, data):
         if self.shell is None:
             if data in (b"\r", b"\n"):
-                self.term.clear()
+                if self.term is not None:
+                    self.term.clear()
                 self.start()
             return
         try:

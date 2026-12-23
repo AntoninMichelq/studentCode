@@ -9,10 +9,47 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Format du fichier d'origine, rendu tel quel à l'enregistrement : l'éditeur travaille toujours
+/// en UTF-8 avec des fins de ligne « \n ».
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Format {
+    /// fins de ligne Windows
+    crlf: bool,
+    /// Windows-1252 / Latin-1 (anciens fichiers) au lieu d'UTF-8
+    latin1: bool,
+    /// marque UTF-8 au début du fichier
+    bom: bool,
+}
+
+/// Caractères 0x80–0x9F de Windows-1252 (les autres octets sont ceux du Latin-1).
+const CP1252: [char; 32] = ['€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ'];
+
+/// Texte d'un fichier et format à lui rendre.
+pub fn decode(bytes: &[u8]) -> (String, Format) {
+    let mut f = Format::default();
+    let body = match bytes.strip_prefix(b"\xef\xbb\xbf") { Some(b) => { f.bom = true; b } None => bytes };
+    let text = match std::str::from_utf8(body) {
+        Ok(t) => t.to_string(),
+        Err(_) => {
+            f.latin1 = true;
+            f.bom = false;
+            bytes.iter().map(|&b| if (0x80..0xa0).contains(&b) { CP1252[b as usize - 0x80] } else { b as char }).collect()
+        }
+    };
+    let crlf = text.matches("\r\n").count();
+    // fichier mélangé : la fin de ligne la plus fréquente
+    f.crlf = crlf * 2 > text.matches('\n').count();
+    (if crlf > 0 { text.replace("\r\n", "\n") } else { text }, f)
+}
+
 pub struct Doc {
     pub path: Option<PathBuf>,
     pub text: String,
     saved_hash: u64,
+    format: Format,
+    /// lignes au dernier passage, pour que les points d'arrêt suivent le texte
+    bp_lines: Option<(u64, Vec<u64>)>,
     pub lang: Lang,
     pub id: egui::Id,
     /// coloration gardée d'une image à l'autre (texte, thème, taille). On ne garde pas la mise en
@@ -74,7 +111,7 @@ fn hash(s: &str) -> u64 {
 impl Doc {
     pub fn new_empty(n: usize) -> Doc {
         Doc {
-            path: None, text: String::new(), saved_hash: hash(""), lang: Lang::Plain,
+            path: None, text: String::new(), saved_hash: hash(""), format: Format::default(), bp_lines: None, lang: Lang::Plain,
             id: egui::Id::new(("doc", n, std::time::SystemTime::now())), cache: None, last_galley: None,
             breakpoints: BTreeSet::new(), goto: None, cursor_line: 1, cursor_col: 1, find: None, find_next: false,
             remote: None, untitled: n, untitled_ext: "py".into(), folded: BTreeSet::new(), folds: None, lines_before: 0, pending_comment: false, pending_duplicate: false, pending_edit: None, want_focus: false, last_sel: None, find_back: false, replace_with: None,
@@ -105,8 +142,9 @@ impl Doc {
         if bytes.iter().take(8000).any(|&b| b == 0) {
             return Err("fichier binaire".into());
         }
-        let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+        let (text, format) = decode(&bytes);
         let mut d = Doc::new_empty(0);
+        d.format = format;
         d.untitled = 0;
         d.id = egui::Id::new(("doc", path));
         d.saved_hash = hash(&text);
@@ -116,8 +154,10 @@ impl Doc {
         Ok(d)
     }
 
-    pub fn from_remote(key: &str, path: &str, label: &str, text: String) -> Doc {
+    pub fn from_remote(key: &str, path: &str, label: &str, bytes: &[u8]) -> Doc {
+        let (text, format) = decode(bytes);
         let mut d = Doc::new_empty(0);
+        d.format = format;
         d.id = egui::Id::new(("remote", key, path));
         d.saved_hash = hash(&text);
         d.text = text;
@@ -157,16 +197,70 @@ impl Doc {
 
     pub fn save(&mut self) -> Result<(), String> {
         let path = self.path.clone().ok_or("pas de nom de fichier")?;
-        std::fs::write(&path, self.text.as_bytes()).map_err(|e| e.to_string())?;
+        let data = self.encode();
+        std::fs::write(&path, data).map_err(|e| e.to_string())?;
         self.saved_hash = hash(&self.text);
         Ok(())
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+        let data = self.encode();
+        std::fs::write(&path, data).map_err(|e| e.to_string())?;
+        // seulement après la réussite : un échec ne doit pas faire oublier l'ancien fichier
+        self.moved_to(path);
+        self.remote = None;
+        self.untitled = 0;
+        self.saved_hash = hash(&self.text);
+        Ok(())
+    }
+
+    /// Le fichier a changé de nom ou de dossier.
+    pub fn moved_to(&mut self, path: PathBuf) {
         self.lang = Lang::detect(&path.to_string_lossy());
         self.path = Some(path);
         self.cache = None;
-        self.save()
+        self.folds = None;
+    }
+
+    /// Contenu à écrire, dans le format d'origine du fichier. Si un caractère n'existe pas dans
+    /// l'ancien codage, le fichier passe en UTF-8 plutôt que de perdre du texte.
+    pub fn encode(&mut self) -> Vec<u8> {
+        let text = if self.format.crlf { self.text.replace('\n', "\r\n") } else { self.text.clone() };
+        if self.format.latin1 {
+            let bytes: Option<Vec<u8>> = text.chars().map(|c| match c as u32 {
+                n @ (0..=0x7f | 0xa0..=0xff) => Some(n as u8),
+                _ => CP1252.iter().position(|x| *x == c).map(|k| 0x80 + k as u8),
+            }).collect();
+            if let Some(b) = bytes { return b; }
+            self.format.latin1 = false;
+        }
+        let mut out = if self.format.bom { b"\xef\xbb\xbf".to_vec() } else { Vec::new() };
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+
+    /// Décale les points d'arrêt quand des lignes sont ajoutées ou supprimées. Vrai s'ils ont bougé.
+    pub fn track_lines(&mut self) -> bool {
+        if self.breakpoints.is_empty() { self.bp_lines = None; return false; }
+        let h = hash(&self.text);
+        if self.bp_lines.as_ref().map(|(k, _)| *k == h).unwrap_or(false) { return false; }
+        let new: Vec<u64> = self.text.split('\n').map(hash).collect();
+        let Some((_, old)) = self.bp_lines.replace((h, new)) else { return false };
+        let new = &self.bp_lines.as_ref().unwrap().1;
+        let short = old.len().min(new.len());
+        let pre = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suf = old.iter().rev().zip(new.iter().rev()).take(short - pre).take_while(|(a, b)| a == b).count();
+        let mid = new.len() - suf - pre; // lignes remplacées
+        let moved: BTreeSet<usize> = self.breakpoints.iter().filter_map(|&line| {
+            let k = line.saturating_sub(1);
+            if k < pre { Some(line) }
+            else if k >= old.len() - suf { Some(line + new.len() - old.len()) }
+            else if mid > 0 { Some(pre + (k - pre).min(mid - 1) + 1) }
+            else { None }
+        }).collect();
+        let changed = moved != self.breakpoints;
+        self.breakpoints = moved;
+        changed
     }
 
     /// Recharge le fichier s'il a changé sur le disque et n'a pas été modifié ici.
@@ -175,8 +269,10 @@ impl Doc {
             return;
         }
         if let Some(p) = &self.path {
-            if let Ok(t) = std::fs::read_to_string(p) {
-                let t = t.replace("\r\n", "\n");
+            if let Ok(b) = std::fs::read(p) {
+                if b.len() > 20_000_000 || b.iter().take(8000).any(|&x| x == 0) { return; }
+                let (t, f) = decode(&b);
+                self.format = f;
                 if hash(&t) != self.saved_hash {
                     self.saved_hash = hash(&t);
                     self.text = t;
@@ -255,6 +351,9 @@ impl Doc {
               error_line: Option<usize>, show_breakpoints: bool, o: &EditorOpts) -> EditorEvents {
         let mut events = EditorEvents::default();
         let (cw, row_h) = ui.fonts_mut(|f| (f.glyph_width(font, '0'), f.row_height(font)));
+        // jamais de largeur/hauteur nulle, négative ou infinie : sinon division par zéro / boucles infinies
+        let cw = if cw.is_finite() { cw.max(1.0) } else { 1.0 };
+        let row_h = if row_h.is_finite() { row_h.max(1.0) } else { 1.0 };
         let lines = self.text.matches('\n').count() + 1;
         // un changement du nombre de lignes déplace les blocs : on déplie tout
         if lines != self.lines_before { self.folded.clear(); self.lines_before = lines; }
@@ -280,19 +379,26 @@ impl Doc {
             if ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
                 ui.ctx().request_repaint();
             } else if let Some(cmd) = self.pending_edit.take() {
+                let before = hash(&self.text);
                 self.apply_edit(ui.ctx(), te_id, cmd);
+                if before != hash(&self.text) { events.changed = true; }
             }
         }
         let focused = ui.memory(|m| m.has_focus(te_id));
         if !o.vim && self.vim.mode != crate::vim::Mode::Insert { self.vim = crate::vim::Vim::new(); self.vim.mode = crate::vim::Mode::Insert; }
         if o.vim && self.vim.mode == crate::vim::Mode::Insert && self.vim_set.is_none() && !focused { self.vim.mode = crate::vim::Mode::Normal; }
         if o.vim && focused {
-            let page = (ui.available_height() / row_h).max(4.0) as usize;
+            let page = (ui.available_height().max(0.0) / row_h).max(4.0) as usize;
             self.vim_input(ui, te_id, o, page, &mut events);
         }
         let vim_normal = o.vim && self.vim.mode != crate::vim::Mode::Insert;
         if focused || self.pending_comment || self.pending_duplicate {
-            if !vim_normal || self.pending_comment || self.pending_duplicate { self.handle_keys(ui, te_id, o); }
+            if !vim_normal || self.pending_comment || self.pending_duplicate {
+                // handle_keys vide le cache quand il modifie le texte
+                let had = self.cache.is_some();
+                self.handle_keys(ui, te_id, o);
+                if had && self.cache.is_none() { events.changed = true; }
+            }
         }
         // recherche : sélectionner l'occurrence suivante
         let mut scroll_to: Option<usize> = self.goto.take();
@@ -409,7 +515,7 @@ impl Doc {
                 .frame(egui::Frame::NONE)
                 .margin(egui::Margin { left: 0, right: 6, top: 2, bottom: 2 })
                 .desired_width(f32::INFINITY)
-                .desired_rows((text_rect.height() / row_h) as usize)
+                .desired_rows((text_rect.height().max(0.0) / row_h) as usize)
                 .lock_focus(true)
                 .layouter(&mut layouter)
                 .show(ui);
@@ -453,7 +559,7 @@ impl Doc {
         };
         let line_of_row = |row: usize| -> usize { starts.partition_point(|&s| s <= row).max(1) };
         // première ligne visible
-        let first_vis = line_of_row(galley.rows.partition_point(|r| r.pos.y + r.rect().height() < offset.y)) - 1;
+        let first_vis = line_of_row(galley.rows.partition_point(|r| r.pos.y + r.rect().height() < offset.y)).saturating_sub(1);
         let line_rect = |line: usize| -> Rect {
             let (y, h) = row_y(line);
             Rect::from_min_size(egui::pos2(text_rect.min.x, y), Vec2::new(text_rect.width().max(4000.0), h))
@@ -479,7 +585,7 @@ impl Doc {
         // guides d'indentation en pointillés, à partir du 2e niveau (comme QScintilla)
         if o.indent_guides {
             let unit = self.indent_unit();
-            let count = (text_rect.height() / row_h) as usize + 3;
+            let count = ((text_rect.height().max(0.0) / row_h) as usize).saturating_add(3);
             for (k, l) in self.text.split('\n').enumerate().skip(first_vis).take(count) {
                 let line = k + 1;
                 let Some(ind) = indent_of(l) else { continue };
@@ -562,11 +668,11 @@ impl Doc {
         // marges : numéros, points d'arrêt / ligne du débogueur, flèches de pliage
         let painter = ui.painter_at(gutter_rect);
         painter.rect_filled(gutter_rect, 0.0, p.bg);
-        let visible = (gutter_rect.height() / row_h).ceil() as usize + 2;
+        let visible = ((gutter_rect.height().max(0.0) / row_h).ceil() as usize).saturating_add(2);
         let headers: std::collections::HashMap<usize, usize> = folds.iter().copied().collect();
         let mut shown = 0;
         let mut i = first_vis;
-        while i < lines && shown < visible + 200 {
+        while i < lines && shown < visible.saturating_add(200) {
             let line = i + 1;
             i += 1;
             let (y, rh) = row_y(line);
@@ -598,6 +704,7 @@ impl Doc {
                 }
             }
         }
+        if self.track_lines() { events.breakpoints_moved = true; }
         if gutter_resp.clicked() {
             if let Some(pos) = gutter_resp.interact_pointer_pos() {
                 // ligne sous le clic, d'après la mise en page (les blocs repliés n'ont pas de hauteur)
@@ -818,7 +925,7 @@ impl Doc {
                 let (lo, hi) = (a.min(cur), a.max(cur));
                 let chars: Vec<char> = self.text.chars().collect();
                 let ls = chars[..lo].iter().rposition(|c| *c == '\n').map(|p| p + 1).unwrap_or(0);
-                let le = chars[hi.min(n)..].iter().position(|c| *c == '\n').map(|p| p + hi + 1).unwrap_or(n);
+                let le = chars[hi.min(n)..].iter().position(|c| *c == '\n').map(|p| (p + hi + 1).min(n)).unwrap_or(n);
                 if cur >= a { CCursorRange::two(CCursor::new(CharIndex(ls)), CCursor::new(CharIndex(le))) }
                 else { CCursorRange::two(CCursor::new(CharIndex(le)), CCursor::new(CharIndex(ls))) }
             }
@@ -841,6 +948,16 @@ impl Doc {
         let mut e = s;
         while e < chars.len() && w(chars[e]) { e += 1; }
         Some(chars[s..e].iter().collect())
+    }
+
+    /// Relit le fichier en abandonnant les modifications (:e!).
+    pub fn revert(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let p = self.path.clone().ok_or("pas de nom de fichier")?;
+        let (t, f) = decode(&std::fs::read(&p).map_err(|e| e.to_string())?);
+        self.replace_all(&t, ctx);
+        self.format = f;
+        self.mark_saved();
+        Ok(())
     }
 
     /// Remplace tout le texte (:e!) en gardant l'annulation possible.
@@ -919,7 +1036,7 @@ impl Doc {
                         let prev = self.text[ps..ls - 1].to_string();
                         self.text.replace_range(ps..le, &format!("{block}\n{prev}"));
                         let d = prev.chars().count() + 1;
-                        CCursorRange::two(CCursor::new(CharIndex(a - d)), CCursor::new(CharIndex(b - d)))
+                        CCursorRange::two(CCursor::new(CharIndex(a.saturating_sub(d))), CCursor::new(CharIndex(b.saturating_sub(d))))
                     }
                     EditCmd::MoveLineDown if le < self.text.len() => {
                         undoer.add_undo(&before);
@@ -927,7 +1044,7 @@ impl Doc {
                         let next = self.text[le + 1..ne].to_string();
                         self.text.replace_range(ls..ne, &format!("{next}\n{block}"));
                         let d = next.chars().count() + 1;
-                        CCursorRange::two(CCursor::new(CharIndex(a + d)), CCursor::new(CharIndex(b + d)))
+                        CCursorRange::two(CCursor::new(CharIndex(a.saturating_add(d))), CCursor::new(CharIndex(b.saturating_add(d))))
                     }
                     _ => range,
                 }
@@ -994,6 +1111,8 @@ impl Doc {
         let sorted = range.as_sorted_char_range();
         let (s, e) = (char_to_byte(&self.text, sorted.start.0), char_to_byte(&self.text, sorted.end.0));
         let line_start = self.text[..s].rfind('\n').map(|x| x + 1).unwrap_or(0);
+        // sélection finissant au début d'une ligne : cette ligne n'est pas touchée
+        let e2 = if e > s && self.text[..e].ends_with('\n') { e - 1 } else { e };
         let new_cursor: (usize, usize);
         if enter {
             let line = &self.text[line_start..s];
@@ -1018,22 +1137,24 @@ impl Doc {
             let c = self.text[..s].chars().count() + unit.chars().count();
             new_cursor = (c, c);
         } else if dup {
-            let le = self.text[e..].find('\n').map(|x| x + e).unwrap_or(self.text.len());
+            let le = self.text[e2..].find('\n').map(|x| x + e2).unwrap_or(self.text.len());
             let block = self.text[line_start..le].to_string();
             self.text.insert_str(le, &format!("\n{block}"));
             let shift = block.chars().count() + 1;
             new_cursor = (sorted.start.0 + shift, sorted.end.0 + shift);
         } else {
             // plusieurs lignes : indenter, désindenter ou commenter
-            let le = self.text[e..].find('\n').map(|x| x + e).unwrap_or(self.text.len());
+            let le = self.text[e2..].find('\n').map(|x| x + e2).unwrap_or(self.text.len());
             let block = self.text[line_start..le].to_string();
             let (lc, bo, bc) = self.lang.comments();
             let new_block: String = if comment {
                 let mark = if lc.is_empty() { bo } else { lc };
                 let close = if lc.is_empty() { bc } else { "" };
-                let all = block.lines().filter(|l| !l.trim().is_empty())
+                // langage sans commentaire connu : ne rien changer
+                if mark.is_empty() { block.clone() } else {
+                let all = block.split('\n').filter(|l| !l.trim().is_empty())
                     .all(|l| l.trim_start().starts_with(mark));
-                block.lines().map(|l| {
+                block.split('\n').map(|l| {
                     if l.trim().is_empty() { return l.to_string(); }
                     let ind = l.len() - l.trim_start().len();
                     if all {
@@ -1047,17 +1168,32 @@ impl Doc {
                         format!("{}{} {} {}", &l[..ind], mark, &l[ind..], close)
                     }
                 }).collect::<Vec<_>>().join("\n")
+                }
             } else if untab {
-                block.lines().map(|l| {
+                block.split('\n').map(|l| {
                     let n = l.chars().take(o.tab_width.max(1)).take_while(|c| *c == ' ').count();
-                    if n == 0 && l.starts_with('\t') { l[1..].to_string() } else { l[n..].to_string() }
+                    if n == 0 && l.starts_with('\t') { l.get(1..).unwrap_or("").to_string() } else { l.get(n..).unwrap_or("").to_string() }
                 }).collect::<Vec<_>>().join("\n")
             } else {
-                block.lines().map(|l| if l.is_empty() { String::new() } else { format!("{unit}{l}") }).collect::<Vec<_>>().join("\n")
+                block.split('\n').map(|l| if l.is_empty() { String::new() } else { format!("{unit}{l}") }).collect::<Vec<_>>().join("\n")
             };
             self.text.replace_range(line_start..le, &new_block);
             let a = self.text[..line_start].chars().count();
-            new_cursor = (a, a + new_block.chars().count());
+            new_cursor = if block.contains('\n') {
+                (a, a + new_block.chars().count())
+            } else {
+                // une seule ligne : le curseur (ou la sélection) reste sur le même texte
+                let ind = if comment { block.chars().take_while(|c| c.is_whitespace()).count() } else { 0 };
+                let (old, new) = (block.chars().count() as isize, new_block.chars().count() as isize);
+                let delta = if comment && !bc.is_empty() && lc.is_empty() && old != new {
+                    (bo.chars().count() as isize + 1) * (new - old).signum()
+                } else { new - old };
+                let at = |c: usize| {
+                    let col = c - a;
+                    a + if col < ind { col } else { (col as isize + delta).clamp(ind as isize, new.max(ind as isize)) as usize }
+                };
+                (at(sorted.start.0), at(sorted.end.0))
+            };
         }
         state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(CharIndex(new_cursor.0)), CCursor::new(CharIndex(new_cursor.1)))));
         state.store(&ctx, te_id);
@@ -1141,6 +1277,7 @@ pub struct EditorEvents {
     pub leader_keys: Vec<crate::vim::K>,
     pub changed: bool,
     pub breakpoint: Option<usize>,
+    pub breakpoints_moved: bool,
     pub found: bool,
     pub not_found: bool,
     pub matches: usize,
@@ -1319,6 +1456,54 @@ mod tests {
         assert_eq!(d.text, "abc");
         d.apply_edit(&ctx, id, EditCmd::Redo);
         assert_eq!(d.text, "");
+    }
+
+    #[test]
+    fn keeps_encoding_and_line_endings() {
+        // un fichier Windows (CRLF) ou Latin-1 garde son format à l'enregistrement
+        let dir = std::env::temp_dir().join(format!("sc-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in [("crlf.py", &b"a = 1\r\nb = 2\r\n"[..]), ("latin.java", b"String s = \"\xe9t\xe9\";\n"),
+                              ("bom.c", b"\xef\xbb\xbfint x;\r\n"), ("lf.c", b"a\nb\n")] {
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            let mut d = Doc::open(&f).unwrap();
+            assert!(!d.text.contains('\r') && !d.text.contains('\u{fffd}') && !d.text.contains('\u{feff}'), "{name}");
+            d.save().unwrap();
+            assert_eq!(std::fs::read(&f).unwrap(), bytes, "{name}");
+            d.reload_if_changed();
+            assert!(!d.dirty(), "{name}");
+        }
+        // un caractère absent du Latin-1 : le fichier passe en UTF-8 plutôt que de perdre le texte
+        let f = dir.join("latin.java");
+        let mut d = Doc::open(&f).unwrap();
+        d.text.push('日');
+        d.save().unwrap();
+        assert!(std::fs::read_to_string(&f).unwrap().contains("été") && std::fs::read_to_string(&f).unwrap().contains('日'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_as_keeps_the_file() {
+        let mut d = Doc::untitled(3, "x");
+        assert!(d.save_as(PathBuf::from("/dossier/absent/x.c")).is_err());
+        assert!(d.path.is_none() && d.untitled == 3);
+    }
+
+    #[test]
+    fn breakpoints_follow_lines() {
+        let mut d = Doc::untitled(1, "a\nb\nc\nd");
+        d.breakpoints = [3].into();
+        d.track_lines();
+        d.text = "a\nnouveau\nb\nc\nd".into();
+        assert!(d.track_lines());
+        assert_eq!(d.breakpoints, [4].into());
+        d.text = "b\nc\nd".into();
+        d.track_lines();
+        assert_eq!(d.breakpoints, [2].into());
+        d.text = "b\nd".into();
+        d.track_lines();
+        assert!(d.breakpoints.is_empty());
     }
 
     #[test]

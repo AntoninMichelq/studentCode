@@ -22,7 +22,11 @@ fn store(m: &BTreeMap<String, String>) {
     }
     let Ok(plain) = serde_json::to_vec(m) else { return };
     let Some(data) = protect(&plain) else { return };
-    let _ = std::fs::write(&f, data);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); } // privé dès sa création
+    if let Ok(mut h) = o.open(&f) { use std::io::Write; let _ = h.write_all(&data); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -108,8 +112,13 @@ fn dpapi(d: &[u8], encrypt: bool) -> Option<Vec<u8>> {
         } else {
             CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out)
         };
-        if ok == 0 {
+        if ok == 0 || out.pbData.is_null() {
             return None;
+        }
+        if out.cbData == 0 {
+            // buffer vide : from_raw_parts exige un pointeur non nul mais on est déjà passé ci-dessus
+            LocalFree(out.pbData as _);
+            return Some(Vec::new());
         }
         let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
         LocalFree(out.pbData as _);

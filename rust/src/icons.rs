@@ -71,7 +71,8 @@ pub fn paint_named(p: &Painter, name: &'static str, c: Pos2, size: f32, col: Col
 }
 
 fn snap(p: &Painter, c: Pos2) -> Pos2 {
-    let ppp = p.ctx().pixels_per_point();
+    // ppp ne devrait jamais être 0 (division par zéro), mais on le borne par prudence
+    let ppp = p.ctx().pixels_per_point().max(0.1);
     pos2((c.x * ppp).round() / ppp, (c.y * ppp).round() / ppp)
 }
 
@@ -173,6 +174,7 @@ pub fn menu_item(ui: &mut egui::Ui, icon: Icon, col: Color32, text: &str) -> egu
 pub fn push_button(ui: &mut egui::Ui, pal: &crate::theme::Palette, icon: Option<(Icon, Color32)>, text: &str,
                    primary: bool, enabled: bool, w: f32, h: f32) -> egui::Response {
     let w = if w <= 0.0 { ui.available_width() } else { w };
+    let w = w.max(1.0);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), if enabled { Sense::click() } else { Sense::hover() });
     let resp = tolerant(ui, resp);
     let bg = if primary {
@@ -182,7 +184,7 @@ pub fn push_button(ui: &mut egui::Ui, pal: &crate::theme::Palette, icon: Option<
     let font = if primary { egui::FontId::new(13.3, egui::FontFamily::Name("bold".into())) } else { egui::FontId::proportional(13.3) };
     let col = if !enabled { pal.comment } else if primary { pal.bg_dark } else { pal.fg };
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), col)).size().x;
-    let iw = if icon.is_some() { 18.0 + 8.0 } else { 0.0 };
+    let iw = if icon.is_none() { 0.0 } else if text.is_empty() { 18.0 } else { 18.0 + 8.0 };
     let x0 = r.center().x - (tw + iw) / 2.0;
     if let Some((ic, c)) = icon { paint(ui.painter(), ic, pos2(x0 + 9.0, r.center().y), 18.0, if enabled { c } else { pal.comment }); }
     ui.painter().text(pos2(x0 + iw, r.center().y), egui::Align2::LEFT_CENTER, text, font, col);
@@ -193,6 +195,7 @@ pub fn push_button(ui: &mut egui::Ui, pal: &crate::theme::Palette, icon: Option<
 pub fn line_edit(ui: &mut egui::Ui, pal: &crate::theme::Palette, text: &mut String, hint: &str, id: egui::Id,
                  enabled: bool, w: f32) -> egui::Response {
     let w = if w <= 0.0 { ui.available_width() } else { w };
+    let w = w.max(1.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
     let foc = ui.memory(|m| m.has_focus(id));
     ui.painter().rect_filled(r, 5.0, pal.bg);

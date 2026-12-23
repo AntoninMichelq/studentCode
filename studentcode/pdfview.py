@@ -159,8 +159,9 @@ class Canvas(QWidget):
         if ctrl and k == Qt.Key.Key_C:
             t.copy()
         elif ctrl and k == Qt.Key.Key_A:
-            self.sel = (t.current_page(), 0, t.textpage(t.current_page()).count_chars())
-            self.update()
+            if t.count > 0:
+                self.sel = (t.current_page(), 0, t.textpage(t.current_page()).count_chars())
+                self.update()
         elif ctrl and k == Qt.Key.Key_F:
             t.show_search()
         elif ctrl and k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
@@ -194,7 +195,7 @@ class PdfTab(QWidget):
         self.doc = pdfium.PdfDocument(path)
         self.count = len(self.doc)
         self.sizes = [self.doc[i].get_size() for i in range(self.count)]
-        self.widest = max((w for w, h in self.sizes), default=595)
+        self.widest = max((w for w, h in self.sizes if w > 0), default=595)
         self.cache = {}            # page -> (échelle, QImage)
         self.textpages = {}
         self.links = {}
@@ -342,6 +343,8 @@ class PdfTab(QWidget):
 
     def relayout(self, keep=None):
         """Recalcule la position des pages ; garde le même endroit du document en vue."""
+        if not self.sizes or self.count == 0:
+            return
         vbar = self.area.verticalScrollBar()
         if keep is None and self.offsets:
             top = vbar.value()
@@ -350,7 +353,7 @@ class PdfTab(QWidget):
         if self.fit_page:
             vh = max(self.area.viewport().height() - 2 * MARGIN, 100)
             self.scale = min((self.view_width() - 2 * MARGIN) / self.widest,
-                             vh / max(h for w, h in self.sizes))
+                             vh / max((h for w, h in self.sizes if h > 0), default=842))
         elif self.fit:
             self.scale = (self.view_width() - 2 * MARGIN) / self.widest
         self.scale = max(0.2, min(self.scale, 6.0))
@@ -363,7 +366,8 @@ class PdfTab(QWidget):
         self.canvas.resize(width, y - GAP + MARGIN)
         if keep:
             i, frac = keep
-            vbar.setValue(int(self.offsets[i] + frac * self.page_h(i)))
+            if 0 <= i < len(self.offsets):
+                vbar.setValue(int(self.offsets[i] + frac * self.page_h(i)))
         self.update_labels()
         self.canvas.update()
 
@@ -433,7 +437,7 @@ class PdfTab(QWidget):
         vbar, hbar = self.area.verticalScrollBar(), self.area.horizontalScrollBar()
         ax = anchor.x() if anchor else self.canvas.width() / 2
         ay = anchor.y() if anchor else vbar.value() + self.area.viewport().height() / 2
-        ratio = scale / self.scale
+        ratio = scale / max(self.scale, 1e-6)
         view_y = ay - vbar.value()
         view_x = ax - hbar.value()
         self.fit = self.fit_page = False
@@ -483,24 +487,31 @@ class PdfTab(QWidget):
         if not self.todo:
             return
         i = self.todo.pop(0)
+        if not (0 <= i < self.count):
+            if self.todo:
+                self.render_timer.start(0)
+            return
         c = self.cache.get(i)
         if c is None or abs(c[0] - self.scale) > 1e-3:
-            dpr = self.devicePixelRatioF()
-            bmp = self.doc[i].render(scale=self.scale * dpr, rev_byteorder=True, may_draw_forms=True)
-            img = QImage(bmp.buffer, bmp.width, bmp.height, bmp.stride, QImage.Format.Format_RGB888).copy()
-            if self.dark:   # couleurs inversées, puis fond ramené à celui du thème
-                img.invertPixels()
-                qp = QPainter(img)
-                qp.setCompositionMode(QPainter.CompositionMode.CompositionMode_Lighten)
-                qp.fillRect(img.rect(), QColor("#1a1b26" if not LIGHT else BG))
-                qp.end()
-            img.setDevicePixelRatio(dpr)
-            self.cache[i] = (self.scale, img)
-            if len(self.cache) > CACHE_MAX:   # on oublie les pages les plus éloignées
-                cur = self.current_page()
-                far = max(self.cache, key=lambda p: abs(p - cur))
-                self.cache.pop(far, None)
-            self.canvas.update(self.page_rect(i))
+            try:
+                dpr = self.devicePixelRatioF()
+                bmp = self.doc[i].render(scale=self.scale * dpr, rev_byteorder=True, may_draw_forms=True)
+                img = QImage(bmp.buffer, bmp.width, bmp.height, bmp.stride, QImage.Format.Format_RGB888).copy()
+                if self.dark:   # couleurs inversées, puis fond ramené à celui du thème
+                    img.invertPixels()
+                    qp = QPainter(img)
+                    qp.setCompositionMode(QPainter.CompositionMode.CompositionMode_Lighten)
+                    qp.fillRect(img.rect(), QColor("#1a1b26" if not LIGHT else BG))
+                    qp.end()
+                img.setDevicePixelRatio(dpr)
+                self.cache[i] = (self.scale, img)
+                if len(self.cache) > CACHE_MAX:   # on oublie les pages les plus éloignées
+                    cur = self.current_page()
+                    far = max(self.cache, key=lambda p: abs(p - cur))
+                    self.cache.pop(far, None)
+                self.canvas.update(self.page_rect(i))
+            except Exception:
+                pass
         if self.todo:
             self.render_timer.start(0)
 
@@ -599,6 +610,7 @@ class PdfTab(QWidget):
                     out.append((box, target))
         except Exception:
             pass
+        weblinks = None
         try:   # adresses écrites en clair dans le texte
             weblinks = praw.FPDFLink_LoadWebLinks(self.textpage(i).raw)
             for k in range(praw.FPDFLink_CountWebLinks(weblinks)):
@@ -611,9 +623,14 @@ class PdfTab(QWidget):
                     praw.FPDFLink_GetRect(weblinks, k, j, ctypes.byref(l), ctypes.byref(t),
                                           ctypes.byref(r), ctypes.byref(b))
                     out.append(((l.value, b.value, r.value, t.value), ("url", url)))
-            praw.FPDFLink_CloseWebLinks(weblinks)
         except Exception:
             pass
+        finally:
+            if weblinks:
+                try:
+                    praw.FPDFLink_CloseWebLinks(weblinks)
+                except Exception:
+                    pass
         self.links[i] = out
         return out
 

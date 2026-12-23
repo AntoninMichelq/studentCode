@@ -127,15 +127,29 @@ pub fn apply(ctx: &egui::Context, p: &Palette, font_size: f32) {
     });
 }
 
+/// Un fichier choisi par l'utilisateur n'est accepté que s'il ressemble vraiment à une police :
+/// taille raisonnable et en-tête TTF/OTF/TTC valide (un fichier corrompu ferait paniquer egui).
+fn valid_font(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 50_000_000 { return false; }
+    let head = b.get(..4);
+    head == Some(&b"\x00\x01\x00\x00"[..])
+        || head == Some(&b"OTTO"[..])
+        || head == Some(&b"true"[..])
+        || head == Some(&b"ttcf"[..])
+}
+
 /// Polices : celle du système pour l'interface (Ubuntu, Segoe UI…, comme la version Python) et
 /// JetBrains Mono, Cascadia, Ubuntu Mono ou Consolas pour le code si elles sont installées.
 pub fn load_fonts(ctx: &egui::Context, code_file: &str, ui_file: &str) {
     let dirs = font_dirs();
-    let chosen = |f: &str| if f.is_empty() { None } else { std::fs::read(f).ok() };
+    let chosen = |f: &str| -> Option<Vec<u8>> {
+        if f.is_empty() { return None; }
+        std::fs::read(f).ok().filter(|b| valid_font(b))
+    };
     let first = |names: &[&str]| -> Option<Vec<u8>> {
         for name in names {
             for d in &dirs {
-                if let Some(b) = find_file(d, name, 4).and_then(|p| std::fs::read(p).ok()) { return Some(b); }
+                if let Some(b) = find_file(d, name, 4).and_then(|p| std::fs::read(p).ok()).filter(|b| valid_font(b)) { return Some(b); }
             }
         }
         None
@@ -155,6 +169,11 @@ pub fn load_fonts(ctx: &egui::Context, code_file: &str, ui_file: &str) {
     if let Some(b) = ui_font {
         fonts.font_data.insert("ui".into(), std::sync::Arc::new(egui::FontData::from_owned(b)));
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "ui".into());
+    }
+    // flèches et symboles (→ ⌫ ␣ ✓…) absents d'Ubuntu et des polices d'egui : une police qui les a, en dernier
+    if let Some(b) = first(&["DejaVuSans.ttf", "seguisym.ttf", "NotoSansSymbols2-Regular.ttf", "FreeSans.ttf"]) {
+        fonts.font_data.insert("symbols".into(), std::sync::Arc::new(egui::FontData::from_owned(b)));
+        for f in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] { fonts.families.entry(f).or_default().push("symbols".into()); }
     }
     // famille « bold » : toujours définie (sinon egui s'arrête), avec repli sur la police normale
     let mut bold_fam = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or(prop);

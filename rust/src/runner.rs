@@ -3,7 +3,8 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+use std::time::{Duration, Instant};
 
 pub enum Out {
     Stdout(String),
@@ -24,6 +25,10 @@ pub struct Running {
     stdin: Option<ChildStdin>,
     pub rx: Receiver<Out>,
     pub finished: bool,
+    /// le programme est terminé (code, heure) mais sa sortie n'est pas encore entièrement lue
+    exited: Option<(Option<i32>, Instant)>,
+    /// plus rien à lire : sorties fermées
+    drained: bool,
 }
 
 /// Petit fichier C compilé avec le programme : la sortie s'affiche tout de suite (sinon les
@@ -56,8 +61,8 @@ pub fn python() -> Option<Vec<String>> {
     // interpréteur choisi dans les Paramètres (« /usr/bin/python3.12 », « py -3.11 »…)
     let chosen = crate::settings::globals().python;
     if !chosen.is_empty() {
-        let v: Vec<String> = chosen.split_whitespace().map(String::from).collect();
-        if std::path::Path::new(&v[0]).is_file() || which(&v[0]).is_some() { return Some(v); }
+        let v = command_words(&chosen);
+        if v.first().map(|c| command_exists(c)).unwrap_or(false) { return Some(v); }
     }
     if cfg!(windows) {
         if which("py").is_some() {
@@ -88,7 +93,7 @@ fn java_package(path: &Path) -> String {
     for line in src.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("package ") {
-            return format!("{}.", rest.trim_end_matches(';').trim());
+            return format!("{}.", rest.split(';').next().unwrap_or("").trim());
         }
         if t.starts_with("import ") || t.starts_with("public ") || t.starts_with("class ") {
             break;
@@ -152,7 +157,7 @@ pub fn command_line(path: &Path, args: &[String], python_cmd: Option<&[String]>)
         }
         "py" | "pyw" => {
             let py = python_cmd.ok_or(PYTHON_MISSING.to_string())?;
-            Ok(format!("{cd} && {} -u {}{extra}", py.join(" "), q(&name)))
+            Ok(format!("{cd} && {} -u {}{extra}", py.iter().map(|a| q(a)).collect::<Vec<_>>().join(" "), q(&name)))
         }
         "js" | "mjs" => { need("node", "Installe Node.js : https://nodejs.org")?; Ok(format!("{cd} && node {}{extra}", q(&name))) }
         "rs" => { need("rustc", "Installe Rust : https://rustup.rs")?;
@@ -191,7 +196,8 @@ pub fn shell(line: &str, cwd: &Path) -> Command {
     }
 }
 
-pub fn spawn(mut cmd: Command) -> std::io::Result<Running> {
+/// Lance le programme ; l'écran est redessiné à chaque morceau de sortie, même sans toucher la souris.
+pub fn spawn(mut cmd: Command, ctx: &eframe::egui::Context) -> std::io::Result<Running> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.env("PYTHONUNBUFFERED", "1").env("PYTHONIOENCODING", "utf-8");
     #[cfg(unix)]
@@ -200,40 +206,108 @@ pub fn spawn(mut cmd: Command) -> std::io::Result<Running> {
         cmd.process_group(0); // pour pouvoir arrêter le programme et tout ce qu'il a lancé
     }
     let mut child = cmd.spawn()?;
-    let (tx, rx) = channel();
-    pump(child.stdout.take().unwrap(), tx.clone(), false);
-    pump(child.stderr.take().unwrap(), tx.clone(), true);
+    // canal borné : un programme qui écrit sans fin attend l'affichage au lieu de remplir la mémoire
+    let (tx, rx) = sync_channel(64);
+    pump(child.stdout.take().unwrap(), tx.clone(), false, ctx.clone());
+    pump(child.stderr.take().unwrap(), tx, true, ctx.clone());
     let stdin = child.stdin.take();
-    Ok(Running { child, stdin, rx, finished: false })
+    Ok(Running { child, stdin, rx, finished: false, exited: None, drained: false })
 }
 
-fn pump(mut r: impl Read + Send + 'static, tx: Sender<Out>, err: bool) {
+fn pump(mut r: impl Read + Send + 'static, tx: SyncSender<Out>, err: bool, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
-        let mut pending: Vec<u8> = Vec::new();
+        let mut utf8 = Utf8Chunks::default();
+        let out = |t: String| tx.send(if err { Out::Stderr(t) } else { Out::Stdout(t) }).is_ok();
         loop {
             match r.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    pending.extend_from_slice(&buf[..n]);
-                    // ne pas couper un caractère UTF-8 en deux
-                    let cut = match std::str::from_utf8(&pending) {
-                        Ok(_) => pending.len(),
-                        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                        Err(_) => pending.len(),
-                    };
-                    let text = String::from_utf8_lossy(&pending[..cut]).to_string();
-                    pending.drain(..cut);
-                    let _ = tx.send(if err { Out::Stderr(text) } else { Out::Stdout(text) });
+                    let text = utf8.push(&buf[..n]);
+                    if !text.is_empty() && !out(text) { break; } // arrêté : plus personne ne lit
+                    ctx.request_repaint_after(Duration::from_millis(20));
                 }
             }
         }
+        let rest = utf8.end();
+        if !rest.is_empty() { out(rest); }
+        drop(tx);
+        ctx.request_repaint();
     });
+}
+
+/// Texte reçu par morceaux : un caractère UTF-8 coupé en deux attend sa suite.
+#[derive(Default)]
+pub struct Utf8Chunks(Vec<u8>);
+
+impl Utf8Chunks {
+    pub fn push(&mut self, data: &[u8]) -> String {
+        self.0.extend_from_slice(data);
+        // début d'un caractère incomplet dans les 3 derniers octets
+        let n = self.0.len();
+        let mut cut = n;
+        for k in (n.saturating_sub(3)..n).rev() {
+            let b = self.0[k];
+            if b & 0xc0 == 0x80 { continue; }
+            let want = match b { 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => 1 };
+            if k + want > n { cut = k; }
+            break;
+        }
+        let text = String::from_utf8_lossy(&self.0[..cut]).to_string();
+        self.0.drain(..cut);
+        text
+    }
+    /// Octets restés seuls à la fin.
+    pub fn end(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.0)).to_string()
+    }
+}
+
+/// Commande choisie dans les Paramètres → programme et arguments. Le chemin peut contenir des espaces
+/// (« C:\\Program Files\\… ») et commencer par « ~/ ».
+pub fn command_words(s: &str) -> Vec<String> {
+    let home = |p: &str| match (p.strip_prefix("~/"), directories::BaseDirs::new()) {
+        (Some(r), Some(b)) => b.home_dir().join(r).to_string_lossy().to_string(),
+        _ => p.to_string(),
+    };
+    let whole = home(s.trim());
+    if Path::new(&whole).is_file() { return vec![whole]; }
+    let mut v = split_args(s);
+    if let Some(c) = v.first_mut() { *c = home(c); }
+    v
+}
+
+pub fn command_exists(cmd: &str) -> bool {
+    Path::new(cmd).is_file() || which(cmd).is_some()
+}
+
+/// Découpe une ligne d'arguments comme un shell : « "Jean Paul" 3 » donne deux arguments.
+pub fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => { quote = Some(c); cur.get_or_insert_with(String::new); }
+            None if c.is_whitespace() => out.extend(cur.take()),
+            // \" et \' : guillemet ordinaire (les autres \ sont gardés : chemins Windows)
+            _ if c == '\\' && quote != Some('\'') && matches!(it.peek(), Some('"' | '\'')) => cur.get_or_insert_with(String::new).push(it.next().unwrap()),
+            _ => cur.get_or_insert_with(String::new).push(c),
+        }
+    }
+    out.extend(cur);
+    out
 }
 
 impl Proc for Running {
     fn try_recv(&mut self) -> Option<Out> {
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(o) => Some(o),
+            Err(e) => { self.drained |= e == TryRecvError::Disconnected; None }
+        }
     }
     fn write(&mut self, text: &str) {
         Running::write(self, text)
@@ -257,18 +331,19 @@ impl Running {
         }
     }
 
-    /// Code de sortie si le programme est terminé.
+    /// Code de sortie si le programme est terminé et sa sortie entièrement lue. Un programme resté en
+    /// arrière-plan peut garder la sortie ouverte : on ne l'attend pas plus d'un instant.
     pub fn poll_exit(&mut self) -> Option<Option<i32>> {
         if self.finished {
             return None;
         }
-        match self.child.try_wait() {
-            Ok(Some(st)) => {
-                self.finished = true;
-                Some(st.code())
-            }
-            _ => None,
+        if self.exited.is_none() {
+            if let Ok(Some(st)) = self.child.try_wait() { self.exited = Some((st.code(), Instant::now())); }
         }
+        let (code, at) = self.exited?;
+        if !self.drained && at.elapsed() < Duration::from_millis(400) { return None; }
+        self.finished = true;
+        Some(code)
     }
 
     pub fn kill(&mut self) {
@@ -284,6 +359,7 @@ impl Running {
                 .creation_flags(0x0800_0000).status();
         }
         let _ = self.child.kill();
+        let _ = self.child.wait(); // sinon il reste un processus « zombie »
     }
 }
 
@@ -349,6 +425,7 @@ pub static PY_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 pub fn detect_python_version(ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let Some(py) = python() else { return };
+        if py.is_empty() { return; }
         let mut c = std::process::Command::new(&py[0]);
         c.args(&py[1..]).args(["-c", "import sys;print(sys.version.split()[0], sys.prefix != sys.base_prefix)"]);
         #[cfg(windows)]
@@ -363,4 +440,58 @@ pub fn detect_python_version(ctx: eframe::egui::Context) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_like_a_shell() {
+        assert_eq!(split_args(r#"3 "Jean Paul"  'a b' c"d e" "" \"x"#), ["3", "Jean Paul", "a b", "cd e", "", "\"x"]);
+        assert_eq!(split_args(r"C:\dossier\x.txt"), [r"C:\dossier\x.txt"]);
+        assert!(split_args("  ").is_empty());
+    }
+
+    #[test]
+    fn utf8_in_pieces() {
+        let mut u = Utf8Chunks::default();
+        let text = "é€😀 fin";
+        let out: String = text.bytes().map(|b| u.push(&[b])).collect();
+        assert_eq!(out + &u.end(), text);
+        assert_eq!(u.push(b"a\xe9b"), "a\u{fffd}b"); // Latin-1 : rien n'est bloqué
+        assert_eq!(u.push(b"x\xc3"), "x");
+        assert_eq!(u.end(), "\u{fffd}");
+    }
+
+    #[test]
+    fn java_package_with_comment() {
+        let f = std::env::temp_dir().join(format!("sc-pkg-{}.java", std::process::id()));
+        std::fs::write(&f, "package fr.lab; // le TP\nclass A {}\n").unwrap();
+        assert_eq!(java_package(&f), "fr.lab.");
+        let _ = std::fs::remove_file(f);
+    }
+
+    /// Toute la sortie arrive avant la fin, et une boucle sans fin ne remplit pas la mémoire.
+    #[cfg(unix)]
+    #[test]
+    fn output_then_exit_and_kill() {
+        let ctx = eframe::egui::Context::default();
+        let mut r = spawn(shell("seq 1 200000; exit 3", Path::new("/")), &ctx).unwrap();
+        let (mut out, t) = (String::new(), Instant::now());
+        let code = loop {
+            if let Some(c) = r.poll_exit() { break c; }
+            while let Some(Out::Stdout(s) | Out::Stderr(s)) = r.try_recv() { out.push_str(&s); }
+            assert!(t.elapsed().as_secs() < 20);
+        };
+        assert_eq!(code, Some(3));
+        assert!(out.ends_with("199999\n200000\n") && out.lines().count() == 200000);
+        let mut r = spawn(shell("yes", Path::new("/")), &ctx).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut n = 0;
+        while r.try_recv().is_some() && n < 1000 { n += 1; std::thread::sleep(Duration::from_micros(10)); }
+        let pid = r.child.id();
+        r.kill();
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "processus zombie");
+    }
 }
